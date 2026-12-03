@@ -1214,12 +1214,66 @@ function charDiffAnchoredByLines(left, right, opts = {}) {
     return coalesceDiffSegments(out);
 }
 
-function diffTextSegmentsForGranularity(left, right, granularity, opts = {}) {
+function resolveDiffGranularity(granularity) {
     const mode = String(granularity || 'line').toLowerCase();
-    if (mode.startsWith('char')) {
+    if (['sline', 'sword', 'schar'].includes(mode)) return mode;
+    if (mode.startsWith('char')) return 'char';
+    if (mode.startsWith('word')) return 'word';
+    return 'line';
+}
+
+function diffSortedTokens(left, right, mode, opts) {
+    const granularity = mode.slice(1);
+    const compareKeys = (first, second) => first.key < second.key ? -1 : first.key > second.key ? 1 : 0;
+    const sortedTokens = text => {
+        let tokens = tokeniseDiffText(text, granularity, opts);
+        if (granularity === 'line') {
+            tokens = tokens.map(token => ({
+                text: token.text.endsWith('\n') ? token.text : token.text + '\n',
+                key: token.key.replace(/\n$/, '')
+            }));
+        } else if (granularity === 'word') {
+            tokens = tokens.filter(token => /\S/.test(token.text));
+        }
+        return tokens.sort(compareKeys);
+    };
+
+    const leftTokens = sortedTokens(left);
+    const rightTokens = sortedTokens(right);
+    const segments = [];
+    const appendToken = (type, token) => {
+        if (granularity === 'word' && segments.length) {
+            segments.push({ type: 'same', text: ' ' });
+        }
+        segments.push({ type, text: token.text });
+    };
+    let leftIndex = 0;
+    let rightIndex = 0;
+    while (leftIndex < leftTokens.length && rightIndex < rightTokens.length) {
+        const order = compareKeys(leftTokens[leftIndex], rightTokens[rightIndex]);
+        if (order === 0) {
+            appendToken('same', leftTokens[leftIndex++]);
+            rightIndex++;
+        } else if (order < 0) {
+            appendToken('delete', leftTokens[leftIndex++]);
+        } else {
+            appendToken('insert', rightTokens[rightIndex++]);
+        }
+    }
+    while (leftIndex < leftTokens.length) appendToken('delete', leftTokens[leftIndex++]);
+    while (rightIndex < rightTokens.length) appendToken('insert', rightTokens[rightIndex++]);
+    return coalesceDiffSegments(segments);
+}
+
+function diffTextSegmentsForGranularity(left, right, granularity, opts = {}) {
+    const mode = resolveDiffGranularity(granularity);
+    if (mode.startsWith('s')) {
+        return diffSortedTokens(left, right, mode, opts);
+    }
+    if (mode === 'char') {
         return charDiffAnchoredByLines(left, right, opts);
     }
-    if (mode.startsWith('word')) {
+    if (mode === 'word') {
         return tokenDiffAnchoredByLines(left, right, 'word', opts);
     }
     return lcsDiffTokens(tokeniseDiffText(left, granularity, opts), tokeniseDiffText(right, granularity, opts));
@@ -1401,7 +1455,7 @@ function renderDiffNotesPopup(text1, text2, opts = {}) {
 
     bindDiffNotesGranularityControl();
 
-    const resolvedGranularity = String(granularity).toLowerCase().startsWith('char') ? 'char' : String(granularity).toLowerCase().startsWith('word') ? 'word' : 'line';
+    const resolvedGranularity = resolveDiffGranularity(granularity);
     if (modeSelect) modeSelect.value = resolvedGranularity;
 
     let segments;
@@ -1412,7 +1466,7 @@ function renderDiffNotesPopup(text1, text2, opts = {}) {
         return [];
     }
 
-    const isLineMode = resolvedGranularity === 'line';
+    const isLineMode = resolvedGranularity === 'line' || resolvedGranularity === 'sline';
     const context = isLineMode ? getDiffContextFromOptions(opts) : null;
     const displaySegments = isLineMode ? applyLineDiffContext(segments, context) : segments;
     const summary = diffNotesSummary(segments);
@@ -7235,6 +7289,7 @@ function commandHelpSections() {
                 ['diffnotes()', 'Enter two-click note selection mode and show a diff between the two selected notes.'],
                 ['diffnotes({ granularity: "word" })', 'Select two notes and compare by words instead of lines.'],
                 ['diffhl("line", 1, 2)', 'Diff text collected from highlighter 1 against text collected from highlighter 2. Use "word" or "char" for finer granularity.'],
+                ['diffhl("sline", 1, 2)', 'Sort lines before comparing. Use "sword" for sorted whitespace-delimited words or "schar" for sorted characters.'],
                 ['setDiffContext(2, 2)', 'Show two lines before and two lines after changed lines in line-mode note diffs.'],
                 ['clearDiffContext()', 'Clear note-diff context and show full line diffs again.']
             ]
@@ -13904,6 +13959,9 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
       <option value="line" selected>line</option>
       <option value="word">word</option>
       <option value="char">char</option>
+      <option value="sline">sline</option>
+      <option value="sword">sword</option>
+      <option value="schar">schar</option>
     </select>
     <span><span class="diffnotes-deleted">deleted</span> <span class="diffnotes-inserted">inserted</span></span>
     <button onclick="closeDiffNotesPopup()">Close</button>
@@ -14037,6 +14095,7 @@ Text Commands (Can be used with Javascript Eval):
   nested_block_color(level, color, regexes) → Color matching nested brace blocks
   diffnotes()  → Select two notes and show a diff
   diffhl("line",1,2) → Diff text collected from highlighters 1 and 2
+  diffhl("sline",1,2) → Compare sorted lines (also sword or schar)
   setDiffContext(2,2) → Show 2 context lines around note diffs
   clearDiffContext() → Show full note diffs
   searchnotes("text") → Search embedded notes

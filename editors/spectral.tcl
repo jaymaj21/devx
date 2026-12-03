@@ -1546,6 +1546,7 @@ $menu.file add command -label "Exit" -command "exit"
 $menu add cascade -label "Edit" -menu [menu $menu.edit -tearoff 0]  
 $menu.edit add command -label "Select All (Ctrl+a)" -command ".t tag add sel 1.0 end"
 $menu.edit add command -label "Copy (Ctrl+c)" -command "copySelection .t"
+$menu.edit add command -label "Copy Plain Text (Ctrl+Alt+c)" -command "copyPlainTextSelection .t"
 $menu.edit add command -label "Cut (Ctrl+x)" -command "copySelection .t cut"
 $menu.edit add command -label "Paste (Ctrl+v)" -command "multi_paste;"
 $menu.edit add command -label "Trim" -command "trimSelection"
@@ -4551,13 +4552,14 @@ proc load_hex {args} {
 }
 
 proc strdiff_files {granularity file1 file2} {
+  global strdiff_context;
   set cont1 [read_file_contents $file1];
   set cont2 [read_file_contents $file2];
-  if { $cont1 == $cont2 } {
+  if { $cont1 eq $cont2 } {
      tk_messageBox -message "Files are identical";
      return;
   }
-  strdiff $granularity $cont1 $cont2;
+  strdiff_helper $granularity $strdiff_context $cont1 $cont2 {} 0;
 }
 
 package require struct::set
@@ -4696,43 +4698,79 @@ proc strdiff_insert_segments {wnd segments context} {
   }
 }
 
-proc strdiff_helper {granularity {context {}} {string1 {} } {string2 {} } {wnd {}} } {
+proc strdiff_tokens {granularity text} {
+  switch -glob -- $granularity {
+    char* { return [split $text ""] }
+    schar { return [lsort -ascii [split $text ""]] }
+    word* { return [regexp -all -inline {\S+|\s+} $text] }
+    sword { return [lsort -ascii [regexp -all -inline {\S+} $text]] }
+    line* -
+    sline {
+      set lines [split $text "\n"];
+      if {$granularity eq "sline"} {
+        if {[string index $text end] eq "\n"} {
+          set lines [lrange $lines 0 end-1];
+        }
+        set lines [lsort -ascii $lines];
+      }
+      set tokens {};
+      foreach line $lines {
+        lappend tokens "$line\n";
+      }
+      return $tokens;
+    }
+    default { error "Unknown diff granularity: $granularity" }
+  }
+}
+
+proc strdiff_compare_tokens {granularity list1 list2} {
+  set lcsdata [struct::list longestCommonSubsequence $list1 $list2];
+  set diffdata [struct::list lcsInvertMerge $lcsdata [llength $list1] [llength $list2]];
+  set separator [expr {$granularity eq "sword" ? " " : ""}];
+  set segments {};
+  foreach item $diffdata {
+    lassign $item kind idx1 idx2;
+    set chunks {};
+    if {$kind eq "unchanged"} {
+      lappend chunks [list [join [lrange $list1 {*}$idx1] $separator] {}];
+    }
+    if {$kind in {deleted changed}} {
+      lappend chunks [list [join [lrange $list1 {*}$idx1] $separator] deleted];
+    }
+    if {$kind in {added changed}} {
+      lappend chunks [list [join [lrange $list2 {*}$idx2] $separator] inserted];
+    }
+    foreach chunk $chunks {
+      if {$separator ne "" && [llength $segments]} {
+        lappend segments [list $separator {}];
+      }
+      lappend segments $chunk;
+    }
+  }
+  return $segments;
+}
+
+proc strdiff_helper {granularity {context {}} {string1 {} } {string2 {} } {wnd {}} {use_selection 1}} {
  
-  set selranges [.t tag ranges sel];
   # text strings to "difference":
-  if {$string1 == ""} {
+  if {$use_selection && $string1 eq ""} {
+    set selranges [.t tag ranges sel];
     if {[llength $selranges] != 4} {
          tk_messageBox -message "Two selected regions are needed for comparison";
          return;
     }
     set string1  [.t get [lindex $selranges 0] [lindex $selranges 1]]
     set string2  [.t get [lindex $selranges 2] [lindex $selranges 3]]
-  } elseif {$string2 == ""} {
+  } elseif {$use_selection && $string2 eq ""} {
+    set selranges [.t tag ranges sel];
     if {[llength $selranges] != 2} {
          tk_messageBox -message "Need a single selection for comparison";
          return;
     }
     set string2  [.t get [lindex $selranges 0] [lindex $selranges 1]]
   }
-  set wordorchar [string range $granularity 0 3];  
-  if {$wordorchar == "char" } {
-    set list1 [ split $string1 "" ]
-    set list2 [ split $string2 "" ]
-  } elseif {$wordorchar == "word"} {
-    set list1 [ regexp -all -inline {\S+|\s+} $string1 ]
-    set list2 [ regexp -all -inline {\S+|\s+} $string2 ]
-  }  elseif {$wordorchar == "line"} {
-      set list1x [ split $string1 "\n"]
-      set list1 {}
-      foreach x $list1x {
-        lappend list1 [append x "\n"]
-      }
-      set list2x [ split $string2 "\n"]
-      set list2 {}
-      foreach x $list2x {
-        lappend list2 [append x "\n"]
-      }
-  }
+  set list1 [strdiff_tokens $granularity $string1];
+  set list2 [strdiff_tokens $granularity $string2];
 
   if {$granularity == "word_ignorespace" || $granularity == "line_ignorespace" } {
      lremove_regex list1 {^[\t\n\r ]+$} 
@@ -4743,13 +4781,7 @@ proc strdiff_helper {granularity {context {}} {string1 {} } {string2 {} } {wnd {
      lremove_regex list2 {[\t\n\r ]} 
   }
   
-  # these next two lines perform the "diff" operation
-
-  set lcsdata  [ struct::list longestCommonSubsequence $list1 $list2 ]
-
-  set diffdata [ struct::list lcsInvertMerge $lcsdata \
-                                             [ llength $list1 ] \
-                                             [ llength $list2 ] ]
+  set segments [strdiff_compare_tokens $granularity $list1 $list2];
 
   # format the result into the text widget:
   if {$wnd == ""} {
@@ -4761,22 +4793,6 @@ proc strdiff_helper {granularity {context {}} {string1 {} } {string2 {} } {wnd {
   $wnd tag configure deleted  -overstrike true -background  #fd9f9f;
   $wnd tag configure diff_context_separator -foreground #777777 -background #eeeeee;
 
-  set segments {}
-  foreach item $diffdata {
-    lassign $item kind idx1 idx2
-    switch -exact $kind {
-      added     { lappend segments [list [ join [ lrange $list2 {*}$idx2 ] "" ] inserted];
-       }
-      deleted   { lappend segments [list [ join [ lrange $list1 {*}$idx1 ] "" ] deleted];
-       }
-      changed   { lappend segments [list [ join [ lrange $list1 {*}$idx1 ] "" ] deleted];
-                  lappend segments [list [ join [ lrange $list2 {*}$idx2 ] "" ] inserted];
-              }
-      unchanged { lappend segments [list [ join [ lrange $list1 {*}$idx1 ] "" ] {}];
-          }
-      }
-      
-    }
   strdiff_insert_segments $wnd $segments $context
 }
 
@@ -4900,14 +4916,8 @@ proc strdiff++ {granularity ignore_regex {string1 {} } {string2 {} } {wnd {} } }
     }
     set string2  [.t get [lindex $selranges 0] [lindex $selranges 1]]
   }
-  set wordorchar [string range $granularity 0 3];  
-  if {$wordorchar == "char" } {
-    set list1 [ split $string1 "" ]
-    set list2 [ split $string2 "" ]
-  } elseif {$wordorchar == "word"} {
-    set list1 [ regexp -all -inline {\S+|\s+} $string1 ]
-    set list2 [ regexp -all -inline {\S+|\s+} $string2 ]
-  }
+  set list1 [strdiff_tokens $granularity $string1];
+  set list2 [strdiff_tokens $granularity $string2];
 
   if {$granularity == "word_ignorespace" } {
      lremove_regex list1 {^[\t\n\r ]+$} 
@@ -4921,15 +4931,8 @@ proc strdiff++ {granularity ignore_regex {string1 {} } {string2 {} } {wnd {} } }
   lremove_regex list1 $ignore_regex;
   lremove_regex list2 $ignore_regex;
   
-  # these next two lines perform the "diff" operation
+  set segments [strdiff_compare_tokens $granularity $list1 $list2];
 
-  set lcsdata  [ struct::list longestCommonSubsequence $list1 $list2 ]
-
-  set diffdata [ struct::list lcsInvertMerge $lcsdata \
-                                             [ llength $list1 ] \
-                                             [ llength $list2 ] ]
-
-  # format the result into the text widget:
    # format the result into the text widget:
   if {$wnd == ""} {
      set resultsWindow [createResultsWindow "strdiff results"];
@@ -4938,16 +4941,7 @@ proc strdiff++ {granularity ignore_regex {string1 {} } {string2 {} } {wnd {} } }
   
   $wnd tag configure inserted -underline true -background #aafba2;
   $wnd tag configure deleted  -overstrike true -background  #fd9f9f;
-  foreach item $diffdata {
-    lassign $item kind idx1 idx2
-    switch -exact $kind {
-      added     { $wnd insert end [ join [ lrange $list2 {*}$idx2 ] "" ] inserted }
-      deleted   { $wnd insert end [ join [ lrange $list1 {*}$idx1 ] "" ] deleted  }
-      changed   { $wnd insert end [ join [ lrange $list1 {*}$idx1 ] "" ] deleted;
-                  $wnd insert end [ join [ lrange $list2 {*}$idx2 ] "" ] inserted }
-      unchanged { $wnd insert end [ join [ lrange $list1 {*}$idx1 ] "" ] {} }
-      }
-    }
+  strdiff_insert_segments $wnd $segments {};
 }
 
 
@@ -10820,6 +10814,22 @@ proc copySelection {w {docut ""} } {
     } msg;
     #puts stderr $msg;
 }
+proc copyPlainTextSelection {w} {
+    set ranges [$w tag ranges sel];
+    if {![llength $ranges]} {
+        return;
+    }
+    set parts {};
+    foreach {start end} $ranges {
+        lappend parts [$w get $start $end];
+    }
+    clipboard clear;
+    clipboard append -type STRING -- [join $parts "\n"];
+}
+
+bind .t <Control-Alt-c> {copyPlainTextSelection .t; break}
+bind .t <Control-Alt-C> {copyPlainTextSelection .t; break}
+
 bind .t <Control-c> {
      copySelection .t ;
      break;
@@ -19728,13 +19738,13 @@ proc cmdhelp_doc_map {} {
         notesgrep_postfilter {Search Replace And Diff} {Filter notesgrep results.}
         visit_re {Search Replace And Diff} {Visit matches of a regular expression.}
         visit_re_quiet {Search Replace And Diff} {Visit regex matches without noisy status output.}
-        strdiff {Search Replace And Diff} {Show a diff between two strings or selected note contents.}
-        strdiff++ {Search Replace And Diff} {Show a diff while ignoring text matching a regex.}
-        strdiff_files {Search Replace And Diff} {Diff two files.}
-        strdiff_focus {Search Replace And Diff} {Focus the string diff popup.}
+        strdiff {Search Replace And Diff} {Compare two strings or selections. Use sline, sword, or schar for sorted lines, whitespace-delimited words, or characters.}
+        strdiff++ {Search Replace And Diff} {Show a diff while ignoring tokens matching a regex. Also accepts sline, sword, and schar.}
+        strdiff_files {Search Replace And Diff} {Diff two files. Use sline, sword, or schar for sorted lines, words, or characters.}
+        strdiff_focus {Search Replace And Diff} {Show a string diff with context. Also accepts sline, sword, and schar.}
         set_strdiff_context {Search Replace And Diff} {Set context lines for string diffs.}
         clear_strdiff_context {Search Replace And Diff} {Clear string diff context.}
-        diffhl {Search Replace And Diff} {Diff text collected from two highlight colors.}
+        diffhl {Search Replace And Diff} {Diff text collected from two highlight colors. Also accepts sline, sword, and schar.}
         diffdiff {Search Replace And Diff} {Compare diff outputs.}
         create_note {Notes} {Create an inline note button at an index with note text.}
         note {Notes} {Create or manipulate notes.}
