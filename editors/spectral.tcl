@@ -1,5 +1,6 @@
 set all_commands "";
 set spectral_script [info script];
+set spectral_clipboard_jar [file join [file dirname [file normalize [info script]]] SpectralMultimediaHelper target SpectralMultimediaHelper.jar]
 # Command server is opt-in; its scripts execute in the main editor interpreter.
 source [file join [file dirname [file normalize [info script]]] spectral_cmd_server.tcl]
 catch {package require Tkhtml};
@@ -5326,40 +5327,18 @@ array set image_shrunk {};
 array set comment_tags {}
 array set comment_checksums {}
 proc insertAudioRecording {w} {
-      global tmpdir;
-      global installdir;
-      global play_image;
-      global spectral_subfolder;
-      global recorder_script;
-
-      set rsname "$tmpdir/[guid].tcl"
-      set fps [open $rsname w];
-      puts $fps $recorder_script;
-      close $fps;
-     
-      catch {file mkdir "[get_current_folder]/${spectral_subfolder}"}
-      set fname "[get_current_folder]/${spectral_subfolder}/[randString].wav";
-      global sound_filenames;
-
-      exec $installdir/wbin/tclkit-gui-8_6_4-twapi-4_1_27-x86-max.exe  $rsname $installdir/wbin/ $fname;
-      
-      if {[file exists $fname]} {
-            set pos [$w index insert];
-            set btn $w.[randString];
-            $w window create $pos -create " button $btn  -image $play_image -relief flat -command \"playMedia $fname\" -background #ccd3f7 -activebackground #a78737";
-           after 1000 "setTooltip $btn $fname";
-           after 2000 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"$fname\"\}";
-           after 2000 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"$fname\"\}";
-           set sound_filenames($btn) $fname;
-      }
-
-      file delete -force $rsname; 
-      after 5000  "open \"| $installdir/wbin/lame.exe -V2 $fname $fname.mp3\" r";
-      after 10000  "if \[file exists \"$fname.mp3\"\]  \{file delete -force $fname\}";
-      after 2000 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"$fname.mp3\"\}";
-      after 2000 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"$fname.mp3\"\}";
-      
-      
+    if {[catch {
+        set folder [file join [get_current_folder] $::spectral_subfolder]
+        file mkdir $folder
+        set path [file normalize [file join $folder [randString].wav]]
+        if {[file exists $path]} {error "Recording filename already exists"}
+        exec java -jar $::spectral_clipboard_jar record $path
+        if {[file exists $path]} {
+            insertMediaFile $w [$w index insert] $path
+            set ::modified 1
+            updateModifiedStatus
+        }
+    } message]} {tk_messageBox -icon error -message "Recording failed: $message"}
 }
 set selected_device "";
 
@@ -7107,6 +7086,12 @@ proc insertGeneralFile {w pos fname symb} {
     return $btn;
 }
 proc playMedia {fname} {
+     if {[string equal -nocase [file extension $fname] ".wav"] && [file isfile $fname]} {
+         if {[catch {exec java -jar $::spectral_clipboard_jar play $fname} message]} {
+             tk_messageBox -icon error -message "Playback failed: $message"
+         }
+         return
+     }
      global installdir;global tmpdir;global isWindowsExecutable;
      set ffplay ffplay;
      if {$isWindowsExecutable} {set ffplay "$installdir/wbin/ffplay.exe"}
@@ -7222,9 +7207,11 @@ proc insertMediaFile {w pos fname} {
     global sound_filenames;
     set btn $w.[randString];
     global play_image;
-    $w window create $pos -create " button $btn -relief flat -image $play_image -command \"playMedia $fname\" "; 
-    after 2000 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"$fname\"\}";
-    after 2000 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"$fname\"\}";
+    button $btn -relief flat -image $play_image -command [list playMedia $fname]
+    $w window create $pos -window $btn
+    foreach event {<ButtonPress-3> <ButtonPress-2>} {
+        bind $btn $event [list showMediaMenu $btn $fname]
+    }
     set sound_filenames($btn) $fname;
 }
 proc insertScreenshot {w} {
@@ -11290,29 +11277,14 @@ proc pasteSingleSelection {} {
      }
      }
      if {!$has_text && !$has_hlt} {
-        global tmpdir;
-        global installdir;
-        global clipboard_to_file_script
-        set fname "$tmpdir/[guid].bmp";
-
-        set rsname "$tmpdir/[guid].tcl"
-        set fps [open $rsname w];
-        puts $fps $clipboard_to_file_script;
-        close $fps;
-
-        catch {file mkdir "[get_current_folder]/${spectral_subfolder}"}
-        set fnamepng "[get_current_folder]/${spectral_subfolder}/[randString].png";
-        exec $installdir/wbin/tclkit-gui-8_6_4-twapi-4_1_27-x86-max.exe $rsname $fname;
-        if {[file exists $fname]} {
-            catch {
-              exec_convert $fname $fnamepng
-            }
-            if {[file exists $fnamepng]} {
-              insertPhotoFile .t $fnamepng;
-           }
-          file delete $fname;
-        }
-        file delete -force $rsname; 
+        if {[catch {
+            set folder [file join [get_current_folder] $spectral_subfolder]
+            file mkdir $folder
+            set png [file join $folder [randString].png]
+            while {[file exists $png]} {set png [file join $folder [randString].png]}
+            exec java -jar $::spectral_clipboard_jar $png
+            if {[file exists $png]} {insertPhotoFile .t $png}
+        } message]} {addToStatus "Image paste: $message"}
      }
 
      ctext::linemapUpdate .t;
@@ -21853,31 +21825,20 @@ bind [.topFrame.quickCommand component entry] <Return> {
 .t tag configure tempsel -background #ebd7ff
 load_plugin "plugins.tcl"
 load_plugin "plugin_*.tcl"
+load_plugin "sampleplugins/syntax_*.tcl"
 
 proc init_spectral {} {
     beginProgrammaticTextChange;
-    set old_cb ""; 
-    catch {set old_cb [clipboard get]};
-     .t configure -undo 0;
-     .t insert 1.0 "from Beautiful Mondays Ltd\n" highlight3;
-     .t insert 1.0 "Welcome to Spectral Editor\n" highlight2;
-     .t tag add sel 1.0 end;
-     copySelection .t cut;
-     .t mark set insert 1.0;
-     pasteSingleSelection;
-     .t fastdelete 1.0 end;
-     .t configure -undo 1;
+    .t configure -undo 1;
      
     markTextClean .t;
-    clipboard clear;
-    clipboard append $old_cb;
     endProgrammaticTextChange .t 1;
  }
 
 init_spectral; 
 
 
-if {[llength $argv]} {
+if {[info exists ::argv] && [llength $::argv]} {
    catch {
        set fname [lindex $argv 0];
        regsub -all {\\} $fname {/} fname;
