@@ -10900,62 +10900,6 @@ bind .t <Alt-Control-l>    {hyperref;break;}
 
 
 
-set readaloud_script {
-package require Tk;
-package require twapi;
-
-
-set dir [lindex $argv 0];
-cd $dir;
-wm iconbitmap . $dir/bm0.ico
-wm  overrideredirect  .  1
-wm attributes . -topmost 1;
-
-     set x [winfo pointerx .];
-     set y [winfo pointery .];
-     set x [expr max(100, $x-100)];
-     set y [expr max(100, $y-100)];
-    wm geometry . "+$x+$y";
-
-
-set fname [lindex $argv 1];
-set fp [open $fname r];
-fconfigure $fp -encoding utf-8
-set textToRead [read $fp];
-close $fp;
-
-set voice [twapi::comobj Sapi.SpVoice]
-$voice Speak $textToRead 1
-
-button .b -text "Close Reader" -command {
-    catch {
-    $voice -destroy;
-    }
-    exit;
-
-} -background "#f0ad4e" -foreground white -font {Consolas 14 bold};
-
-bind .b <Enter> {%W configure -bg "#ec971f"}
-bind .b <Leave> {%W configure -bg "#f0ad4e"} 
-bind . <Escape> {
-    catch {
-      $voice -destroy;
-    }
-    exit;
-} 
-
-pack .b -side top -fill x;
-update;
-focus .b;
-update;
-}
-
-
-proc tempfilename {ext} {
-  global tmpdir;
-  set fname "$tmpdir/[randString].${ext}";
-  return $fname;
-}
 
 proc readAloud {} {
     set txt {}
@@ -10981,29 +10925,92 @@ proc every {time args} {
 }
 
 
-proc readTextAloud {args} {
- global tmpdir;
- global readaloud_script;
- set fname "$tmpdir/[randString].txt";
- set fp [open $fname w];
-  foreach arg $args {
-   puts $fp $arg;
-  }
- close $fp;
-
- set rsname "$tmpdir/[guid].tcl"
- set fps [open $rsname w];
- puts $fps $readaloud_script ;
- close $fps;
- 
- global installdir;
-  exec $installdir/wbin/tclkit-gui-8_6_4-twapi-4_1_27-x86-max.exe  $rsname $installdir/wbin/ $fname;
-
-  file delete -force $rsname;
-   
- file delete $fname;
+# PowerShell may silently exit before running -Command when launched directly
+# from wish without a console. START gives it its own console, hidden by
+# PowerShell. Files carry UTF-8 input and completion/errors across that boundary.
+proc spectralSpeechCommand {textFile statusFile} {
+    set command {
+        $ErrorActionPreference = 'Stop'
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $textFile = $utf8.GetString([Convert]::FromBase64String('@TEXT_FILE@'))
+        $statusFile = $utf8.GetString([Convert]::FromBase64String('@STATUS_FILE@'))
+        $voice = $null
+        try {
+            Add-Type -AssemblyName System.Speech
+            $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $voice.SetOutputToDefaultAudioDevice()
+            $voice.Speak([IO.File]::ReadAllText($textFile, $utf8))
+            [IO.File]::WriteAllText($statusFile, 'DONE', $utf8)
+        } catch {
+            [IO.File]::WriteAllText($statusFile, ('ERROR: ' + $_.Exception.Message), $utf8)
+            exit 1
+        } finally {
+            if ($null -ne $voice) { $voice.Dispose() }
+        }
+    }
+    return [string map [list \
+        @TEXT_FILE@ [binary encode base64 -maxlen 0 [encoding convertto utf-8 [file nativename $textFile]]] \
+        @STATUS_FILE@ [binary encode base64 -maxlen 0 [encoding convertto utf-8 [file nativename $statusFile]]]] $command]
 }
 
+proc readTextAloud {args} {
+    set text [join $args "\n"]
+    if {[string trim $text] eq ""} {
+        addToStatus "Read aloud: no text selected."
+        return
+    }
+    set textFile ""
+    set statusFile ""
+    if {[catch {
+        set fp [file tempfile textFile]
+        try {
+            fconfigure $fp -encoding utf-8 -translation lf
+            puts -nonewline $fp $text
+        } finally { close $fp }
+        set fp [file tempfile statusFile]
+        close $fp
+        set command [spectralSpeechCommand $textFile $statusFile]
+        set encoded [binary encode base64 -maxlen 0 [encoding convertto unicode $command]]
+        set shell [file nativename [file join $::env(SystemRoot) System32 WindowsPowerShell v1.0 powershell.exe]]
+        set pipe [open [list | $::env(COMSPEC) /d /c start {} /wait $shell -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded 2>@1] r]
+        fconfigure $pipe -blocking 0
+        fileevent $pipe readable [list spectralSpeechOutput $pipe $textFile $statusFile]
+        addToStatus "Read aloud: starting speech."
+    } message]} {
+        foreach path [list $textFile $statusFile] {
+            if {$path ne ""} { catch {file delete $path} }
+        }
+        addToStatus "Read aloud: $message"
+    }
+}
+
+proc spectralSpeechOutput {pipe textFile statusFile} {
+    set output [string trim [read $pipe]]
+    if {$output ne ""} {addToStatus "Read aloud: $output"}
+    if {[eof $pipe]} {
+        fileevent $pipe readable {}
+        fconfigure $pipe -blocking 1
+        set failed [catch {close $pipe} message]
+        set status ""
+        catch {
+            set fp [open $statusFile r]
+            try {
+                fconfigure $fp -encoding utf-8
+                set status [string trim [read $fp]]
+            } finally { close $fp }
+        }
+        foreach path [list $textFile $statusFile] { catch {file delete $path} }
+        if {$status eq "DONE"} {
+            addToStatus "Read aloud: speech completed."
+        } elseif {$status ne ""} {
+            addToStatus "Read aloud: $status"
+        } elseif {$failed} {
+            addToStatus "Read aloud: $message"
+        } else {
+            addToStatus "Read aloud: speech process exited without completing."
+        }
+    }
+}
 
 proc enumerate {{count 0}} {
    set selranges [.t tag ranges sel];
