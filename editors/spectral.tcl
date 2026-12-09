@@ -11048,13 +11048,13 @@ proc enumerate {{count 0}} {
 }
 
 
-proc multi_paste {} {
+proc multi_paste {{prefer_text 0}} {
 
    set selranges [.t tag ranges sel];
    if {[llength $selranges] > 0} {
     set result [tk_messageBox -title "Selections detected"  -message "Paste at selections?" -icon question -type yesno];
     if {$result == "no"} {
-         pasteSingleSelection;
+         pasteSingleSelection $prefer_text;
          return;
     }
     global update_frozen;
@@ -11069,7 +11069,7 @@ proc multi_paste {} {
         }
         set starts($startline) 1;
       }
-      if {[clipboardIsMultiLine]} {
+      if {[clipboardIsMultiLine $prefer_text]} {
           set multiple_inserts_in_a_line 1;
       }
 
@@ -11081,18 +11081,18 @@ proc multi_paste {} {
             set start [lindex $selranges [expr 2*$i]];
             set end [lindex $selranges [expr 2*$i+1]];
             .t mark set insert $start;
-            pasteSingleSelection;
+            pasteSingleSelection $prefer_text;
          }
         
      } else {
           foreach {start end} $selranges {
             .t mark set insert $start;
-            pasteSingleSelection;
+            pasteSingleSelection $prefer_text;
           }
      }
 
   } else {
-       pasteSingleSelection;
+       pasteSingleSelection $prefer_text;
   }
   set update_frozen 0;
   update;
@@ -11119,7 +11119,10 @@ proc contentIsMultiline {cont} {
     return 0;
 }
 
-proc clipboardIsMultiLine {} {
+proc clipboardIsMultiLine {{prefer_text 0}} {
+  if {$prefer_text && ![catch {clipboard get -type STRING} text] && $text ne ""} {
+      return [expr {[string first "\n" $text] >= 0}];
+  }
   set result 0;
   if { [ catch {
    set cont [clipboard get -type HLT];
@@ -11237,7 +11240,12 @@ proc pasteMultiLineEnd {} {
         incr row;
     }
 }
-proc pasteSingleSelection {} {
+proc pasteSingleSelection {{prefer_text 0}} {
+     if {$prefer_text && ![catch {clipboard get -type STRING} text] && $text ne ""} {
+         .t insert [.t index insert] $text;
+         ctext::linemapUpdate .t;
+         return;
+     }
      global spectral_subfolder;
      set has_hlt 0;
      if {[catch {
@@ -11296,6 +11304,10 @@ proc pasteSingleSelection {} {
 
      ctext::linemapUpdate .t;
 }
+# Prefer plain text without changing the clipboard's HLT representation.
+bind .t <Control-Alt-v> {multi_paste 1; break}
+bind .t <Control-Alt-V> {multi_paste 1; break}
+
 bind .t <Control-v> {
     multi_paste;
     break;
