@@ -5,6 +5,37 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Spectral</title>
     
+<style>
+#font-picker {
+    box-sizing: border-box;
+    width: min(42rem, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    padding: 1.25rem;
+    border: 1px solid #a2a9b2;
+    border-radius: 8px;
+    background: #fafbfc;
+    color: #19232e;
+    font: 14px system-ui, sans-serif;
+}
+#font-picker::backdrop { background: rgb(0 0 0 / 40%); }
+#font-picker h2 { margin: 0 0 .75rem; font-size: 1.2rem; }
+#font-picker input { box-sizing: border-box; width: 100%; margin: .25rem 0; }
+#font-picker .font-list { max-height: 45vh; overflow: auto; margin: .75rem 0; }
+#font-picker .font-list button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    width: 100%;
+    height: auto;
+    min-height: 32px;
+    padding: .35rem .6rem;
+    text-align: left;
+}
+#font-picker .font-sample { font-size: 1.15rem; white-space: nowrap; }
+#font-picker .font-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
+#font-picker button:focus-visible { outline: 2px solid #275e99; outline-offset: -2px; }
+</style>
 </head>
 <body>
 <div id="initialInfoOverlay" class="info-overlay" role="presentation" aria-hidden="false">
@@ -56,6 +87,7 @@
     </div>
     <div class="toolbar">
 
+        <button type="button" id="toggle-dark-mode" aria-pressed="false" title="Toggle dark mode and invert highlight colors">Dark mode</button>
         <select id="fontChooser" title="Font for highlighters">
             <option value="No Selection">No Font Selection</option>
             <option value="Arial">Arial</option>
@@ -64,7 +96,35 @@
             <option value="Courier New">Courier New</option>
             <option value="OpenDyslexic">OpenDyslexic</option>
             <option value="OpenDyslexicMono">OpenDyslexicMono</option>
+            <option value="Aptos">Aptos</option>
+            <option value="Atkinson Hyperlegible">Atkinson Hyperlegible</option>
+            <option value="Bahnschrift">Bahnschrift</option>
+            <option value="Calibri">Calibri</option>
+            <option value="Cambria">Cambria</option>
+            <option value="Cascadia Code">Cascadia Code</option>
+            <option value="Cascadia Mono">Cascadia Mono</option>
+            <option value="Comic Sans MS">Comic Sans MS</option>
+            <option value="Consolas">Consolas</option>
+            <option value="DejaVu Sans">DejaVu Sans</option>
+            <option value="DejaVu Sans Mono">DejaVu Sans Mono</option>
+            <option value="Fira Code">Fira Code</option>
+            <option value="Georgia">Georgia</option>
+            <option value="Helvetica">Helvetica</option>
+            <option value="IBM Plex Mono">IBM Plex Mono</option>
+            <option value="Inter">Inter</option>
+            <option value="JetBrains Mono">JetBrains Mono</option>
+            <option value="Liberation Mono">Liberation Mono</option>
+            <option value="Menlo">Menlo</option>
+            <option value="Monaco">Monaco</option>
+            <option value="Noto Sans">Noto Sans</option>
+            <option value="Roboto">Roboto</option>
+            <option value="Segoe UI">Segoe UI</option>
+            <option value="Source Code Pro">Source Code Pro</option>
+            <option value="Tahoma">Tahoma</option>
+            <option value="Trebuchet MS">Trebuchet MS</option>
+            <option value="Ubuntu Mono">Ubuntu Mono</option>
         </select>
+        <button type="button" id="browse-fonts" aria-haspopup="dialog" title="Browse fonts with previews">Fonts…</button>
 
         <select id="sizeChooser" title="Font size for highlighters">
             <option value="0" selected>No Size Selection</option>
@@ -121,6 +181,117 @@
 <br/>
 
 <script id="inline-script">
+document.addEventListener('DOMContentLoaded', () => {
+    const chooser = document.getElementById('fontChooser');
+    const browse = document.getElementById('browse-fonts');
+    const editor = document.getElementById('editor');
+    const picker = document.createElement('dialog');
+    picker.id = 'font-picker';
+    picker.setAttribute('aria-labelledby', 'font-picker-heading');
+    picker.innerHTML = [
+        '<h2 id="font-picker-heading">Choose a font</h2>',
+        '<label for="font-search">Search or enter a font family</label>',
+        '<input id="font-search" type="text" autocomplete="off" autofocus>',
+        '<div class="font-list" role="group" aria-label="Font previews"></div>',
+        '<div class="font-actions">',
+        '<button type="button" class="use-font">Use typed name</button>',
+        '<button type="button" class="load-fonts">Show installed fonts</button>',
+        '<button type="button" class="cancel-font">Cancel</button></div>',
+        '<p role="status"></p>'
+    ].join('');
+    document.body.appendChild(picker);
+
+    const search = picker.querySelector('input');
+    const list = picker.querySelector('.font-list');
+    const load = picker.querySelector('.load-fonts');
+    const status = picker.querySelector('[role="status"]');
+    const families = new Set(Array.from(chooser.options).slice(1).map(option => option.value));
+    let savedRange = null;
+
+    function chooseFont(name) {
+        if (!name) {
+            search.focus();
+            return;
+        }
+        const existing = Array.from(chooser.options).find(option => option.value === name);
+        if (!existing) {
+            chooser.add(new Option(name, name));
+        }
+        families.add(name);
+        chooser.value = name;
+        picker.close();
+        if (savedRange && editor.contains(savedRange.commonAncestorContainer)) {
+            editor.focus();
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(savedRange);
+        }
+        chooser.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function renderFonts() {
+        const query = search.value.trim().toLocaleLowerCase();
+        const previews = document.createDocumentFragment();
+        const matches = Array.from(families)
+            .filter(name => name.toLocaleLowerCase().includes(query))
+            .sort((first, second) => first.localeCompare(second));
+        for (const name of matches) {
+            const option = document.createElement('button');
+            option.type = 'button';
+            option.textContent = name;
+            const sample = document.createElement('span');
+            sample.className = 'font-sample';
+            sample.setAttribute('aria-hidden', 'true');
+            sample.textContent = 'Aa 0O 1l';
+            sample.style.fontFamily = '"' + CSS.escape(name) + '", sans-serif';
+            option.appendChild(sample);
+            option.addEventListener('click', () => chooseFont(name));
+            previews.appendChild(option);
+        }
+        list.replaceChildren(previews);
+    }
+
+    browse.addEventListener('mousedown', event => event.preventDefault());
+    browse.addEventListener('click', () => {
+        const selection = window.getSelection();
+        const range = selection.rangeCount ? selection.getRangeAt(0) : null;
+        savedRange = range && editor.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+        search.value = '';
+        status.textContent = '';
+        renderFonts();
+        picker.showModal();
+    });
+    search.addEventListener('input', renderFonts);
+    picker.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.target === search && event.key === 'Enter') {
+            event.preventDefault();
+            chooseFont(search.value.trim());
+        }
+    });
+    picker.querySelector('.use-font').addEventListener('click', () => chooseFont(search.value.trim()));
+    picker.querySelector('.cancel-font').addEventListener('click', () => picker.close());
+    load.addEventListener('click', async () => {
+        if (typeof window.queryLocalFonts !== 'function') {
+            status.textContent = 'Installed-font browsing is unavailable here. Enter a font family by name.';
+            return;
+        }
+        load.disabled = true;
+        try {
+            const localFonts = await window.queryLocalFonts();
+            for (const font of localFonts) {
+                if (font.family) families.add(font.family);
+            }
+            renderFonts();
+            status.textContent = 'Installed font families added.';
+        } catch {
+            status.textContent = 'Installed-font access was unavailable. Enter a font family by name.';
+        } finally {
+            load.disabled = false;
+        }
+    });
+});
+
 
 // Opens a simple viewer window containing the original <img> HTML
 function showImageFromButton(btn) {
@@ -2091,6 +2262,24 @@ function selectText(containerid) {
   font-weight: normal;
   font-style: small;
 }
+/* Invert the rendered view so saved markup and custom swatch values stay intact. */
+:root.spectral-dark {
+    background: #fff;
+    color-scheme: light;
+    filter: invert(1);
+}
+
+/* Counter-invert raster media. Inline SVG stays in the view's color space
+   so editable SVG text highlights invert along with ordinary highlights. */
+.spectral-dark :is(img, video, canvas) {
+    filter: invert(1);
+}
+
+#toggle-dark-mode[aria-pressed="true"] {
+    outline: 2px solid currentColor;
+    outline-offset: -3px;
+}
+
         body {
             font-family: Arial, sans-serif;
             margin: 20px;
@@ -3268,7 +3457,6 @@ function applyInlineStyle(stylesObj, editableId, highlighterId = null) {
     window.getSelection().removeAllRanges();
 }
 
-var dark = false;
 // Track whether the user has explicitly chosen a foreground colour.
 var __initialHighlighterFg = null;
 var __fontChooserTouched = false;
@@ -7179,6 +7367,13 @@ function scrollEditorToEdge(edge) {
     return '';
 }
 
+function placeCursorAtEnd() {
+    const editor = document.getElementById('editor');
+    editor.focus();
+    window.getSelection().collapse(editor, editor.childNodes.length);
+    saveEditorRange();
+}
+
 function scrollToBottom() {
     return scrollEditorToEdge('bottom');
 }
@@ -7245,6 +7440,7 @@ function commandHelpSections() {
                 ['help()', 'Show the keyboard shortcut help popup.'],
                 ['hideCmd()', 'Hide the bottom command bar.'],
                 ['scrollToTop()', 'Scroll the editor view to the top of the content.'],
+                ['placeCursorAtEnd()', 'Move the insertion caret to the end of the editor.'],
                 ['scrollToBottom()', 'Scroll the editor view to the bottom of the content.']
             ]
         },
@@ -7368,7 +7564,7 @@ function commandHelpSections() {
         {
             title: 'Miscellaneous',
             commands: [
-                ['darken()', 'Invert the page/editor colors for a dark view.'],
+                ['darken() / darken(false)', 'Enable or disable the dark view.'],
                 ['startVideoRecording()', 'Record webcam video into the editor.'],
                 ['startRecording()', 'Record audio into the editor.']
             ]
@@ -7971,83 +8167,14 @@ function redo() {
 
 }
 
- //// Inverting color
- 
-function darken() {
-    dark=true;
-    function traverseAndApplyDark(node) {
-        if (node.nodeType === Node.ELEMENT_NODE) {
-            const tag = node.tagName?.toLowerCase();
-            const isFormControl = ['input', 'textarea', 'button', 'select'].includes(tag);
+const darkModeButton = document.getElementById('toggle-dark-mode');
+darkModeButton.addEventListener('click', () => {
+    darken(!document.documentElement.classList.contains('spectral-dark'));
+});
 
-            if (isFormControl) {
-                const style = window.getComputedStyle(node);
-                const bg = style.backgroundColor || 'rgb(255,255,255)';
-                const fg = style.color || 'rgb(17,17,17)';
-
-                node.style.backgroundColor = invertCSSColor(bg);
-                node.style.color = invertCSSColor(fg);
-                node.style.borderColor = invertCSSColor(style.borderColor || 'rgb(17,17,17)');
-                node.style.caretColor = invertCSSColor(fg);
-            } else {
-                node.style.backgroundColor = '#111111';
-                node.style.color = '#ffffff';
-            }
-        }
-
-        for (const child of node.childNodes) {
-            traverseAndApplyDark(child);
-        }
-    }
-    traverseAndApplyDark(document.body);
-    
-    invertHighlightClassColors();
-    
-    document.getElementById("editorBgColor").value='#111111';
-    document.getElementById("editor").style.backgroundColor='#111111';
-    document.getElementById("hlButton7").style.backgroundColor='#000000';
-    document.getElementById("editor").style.backgroundColor='#111111';
-    document.getElementById("colorChooser").value='#ffffff';
-    
-    const fileInput = document.getElementById("fileLoader");
-
-    fileInput.style.backgroundColor = '#111111';
-    fileInput.style.color = '#ffffff';
-    fileInput.style.border = '1px solid #ffffff';
-    
-
-    
-    setStatus("Dark mode applied");
-}
-
-function invertHighlightClassColors() {
-    for (const sheet of document.styleSheets) {
-        try {
-            for (const rule of sheet.cssRules) {
-                if (rule.selectorText.startsWith(".highlight")) {
-                    const currentColor = rule.style.backgroundColor;
-                    const inverted = invertCSSColor(currentColor);
-                    rule.style.backgroundColor = inverted;
-                }
-            }
-        } catch (e) {
-            // Some stylesheets (e.g. from extensions or cross-origin) may be restricted
-            continue;
-        }
-    }
-
-    
-}
-
-function invertCSSColor(rgb) {
-    const match = rgb.match(/rgba?\((\d+), (\d+), (\d+)/);
-    if (!match) return rgb;
-
-    const r = 255 - parseInt(match[1]);
-    const g = 255 - parseInt(match[2]);
-    const b = 255 - parseInt(match[3]);
-
-    return `rgb(${r}, ${g}, ${b})`;
+function darken(enabled = true) {
+    const active = document.documentElement.classList.toggle('spectral-dark', Boolean(enabled));
+    darkModeButton.setAttribute('aria-pressed', String(active));
 }
 
 function help() {
@@ -14106,7 +14233,7 @@ Text Commands (Can be used with Javascript Eval):
   uc           → Convert to upper case
   lc           → Convert to lowercase
   title        → Convert to Title Case
-  darken       → Switch to dark mode
+  darken() / darken(false) → Enable or disable dark mode
 </pre></div>
 
 
