@@ -13,7 +13,7 @@
     padding: 1.25rem;
     border: 1px solid #a2a9b2;
     border-radius: 8px;
-    background: #fafbfc;
+    background: var(--spectral-background);
     color: #19232e;
     font: 14px system-ui, sans-serif;
 }
@@ -74,7 +74,7 @@
         <button onclick="link()" title="Create link to target">[🔗]</button>    
         <button onclick="xlink()" title="Create external link">ext🔗</button> 
         <button onclick="clearFormattingInSelection()" title="Clear highlighting/formatting from selection">Clear Formatting</button>
-        <input type="color" id="editorBgColor" title="Editor Background Color" value="#ffffff">
+        <input type="color" id="editorBgColor" title="Editor Background Color" value="#e3e3e3">
         <button onclick="setDefaultFont()" title="Set default font and size">𝒟ℱ</button>
         <button onclick="copyEditorToClipboard()" title="Copy editor content to clipboard">📋 Copy</button>
         
@@ -2017,7 +2017,7 @@ function blockColorResolveColor(colorSpec) {
         3: '#aafba2',
         4: '#a5f8f8',
         5: '#f997f9',
-        7: '#ffffff'
+        7: '#e3e3e3'
     };
 
     if (/^\d+$/.test(spec)) {
@@ -2263,8 +2263,10 @@ function selectText(containerid) {
   font-style: small;
 }
 /* Invert the rendered view so saved markup and custom swatch values stay intact. */
+:root { --spectral-background: #e3e3e3; }
+
 :root.spectral-dark {
-    background: #fff;
+    background: var(--spectral-background);
     color-scheme: light;
     filter: invert(1);
 }
@@ -2281,6 +2283,7 @@ function selectText(containerid) {
 }
 
         body {
+            background-color: var(--spectral-background);
             font-family: Arial, sans-serif;
             margin: 20px;
         }
@@ -2329,7 +2332,7 @@ function selectText(containerid) {
             z-index: 10000;
         }
         .info-dialog {
-            background: #ffffff;
+            background: var(--spectral-background);
             border: 1px solid #d8d8d8;
             border-radius: 10px;
             padding: 16px 18px;
@@ -2364,7 +2367,7 @@ function selectText(containerid) {
         .toolbar {
             border: 1px solid #ccc;
             padding: 5px;
-            background: #f3f3f3;
+            background: var(--spectral-background);
         }
         .toolbars {
             position: sticky;
@@ -2377,7 +2380,9 @@ function selectText(containerid) {
         }
 
         .editor {
-            font-family: 'Courier New', Courier, monospace;
+            background-color: var(--spectral-background);
+            font-family: Consolas, 'Courier New', monospace;
+            font-size: medium;
             border: 1px solid #ccc;
             min-height: 600px;
             padding: 10px;
@@ -2411,12 +2416,18 @@ function selectText(containerid) {
             display: inline-block;
             margin-right: 5px;
         }
-        .toolbar-menu > summary {
+        .toolbar :where(button:not(.hlButton):not(.active), select, input[type="text"]:not([id^="searchBox"])),
+.toolbar input::file-selector-button {
+    background-color: var(--spectral-background);
+    color: #111;
+}
+
+.toolbar-menu > summary {
             list-style: none;
             cursor: pointer;
             user-select: none;
             border: 1px solid #aaa;
-            background: #eee;
+            background: var(--spectral-background);
             padding: 3px 8px;
             min-height: 20px;
             line-height: 20px;
@@ -2440,7 +2451,7 @@ function selectText(containerid) {
             max-width: calc(100vw - 16px);
             padding: 6px 8px;
             border: 1px solid #aaa;
-            background: #fff;
+            background: var(--spectral-background);
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
         }
         .toolbar-menu-panel label {
@@ -2468,7 +2479,7 @@ function selectText(containerid) {
             background-color: #ccddf7;
         }
         .highlight7 {
-            background-color: #ffffff;
+            background-color: #e3e3e3;
         }
         .md-table {
             border-collapse: collapse;
@@ -2504,7 +2515,7 @@ function selectText(containerid) {
             width: 150px;
         }
         #searchBox7 {
-            background-color: #ffffff;
+            background-color: var(--spectral-background);
             width: 150px;
         }
         .hlButton {
@@ -2532,7 +2543,7 @@ function selectText(containerid) {
             background-color: #ccddf7;
         }
         #hlButton7 {
-            background-color: #ffffff;
+            background-color: var(--spectral-background);
         }
         #boldButton {
             font-weight : bold;
@@ -2555,7 +2566,7 @@ function selectText(containerid) {
     border: none;
     padding: 4px;
     font-family: monospace;
-    background: #f9f9f9;
+    background: var(--spectral-background);
     color: #333;
 }
 
@@ -2633,7 +2644,7 @@ function selectText(containerid) {
   word-break: break-word;
   overflow-wrap: anywhere;
   border: 1px solid #ccc;
-  background: #fff;
+  background: var(--spectral-background);
   color: #111;
   padding: 6px;
   margin: 0 0 8px 0;
@@ -2667,7 +2678,7 @@ function selectText(containerid) {
   line-height: 1.35;
   border: 1px solid #d0d0d0;
   padding: 10px;
-  background: #fff;
+  background: var(--spectral-background);
 }
 
 .diffnotes-inserted {
@@ -2747,7 +2758,7 @@ function selectText(containerid) {
   height: 28px;
   padding: 2px 6px;
   border: 1px solid #b8b8b8;
-  background: #ffffff;
+  background: var(--spectral-background);
   color: #111111;
   box-shadow: 0 -1px 4px rgba(0,0,0,0.14);
   font-family: Consolas, "Courier New", monospace;
@@ -4408,7 +4419,7 @@ function firstHalfBoldWords(editableId) {
 function toggleEditable(isEditable) {
     const editor = document.getElementById('editor');
     editor.contentEditable = isEditable ? 'true' : 'false';
-    editor.style.backgroundColor = isEditable ? '#ffffff' : '#fafafa';
+    editor.style.backgroundColor = isEditable ? document.getElementById('editorBgColor').value : 'var(--spectral-background)';
     
 }
 function removeBold() {
@@ -5227,13 +5238,78 @@ function nodeTextLength(node) {
 // END inserting html from selection
 // matching brackets
 
+function findOuterBraceStart(text, caret) {
+    let depth = 0;
+    for (let index = caret - 1; index >= 0; index--) {
+        if (text[index] === '}') {
+            depth++;
+        } else if (text[index] === '{') {
+            if (depth === 0) return index;
+            depth--;
+        }
+    }
+    return -1;
+}
+
+function goToOuterBraceStart() {
+    const editor = document.getElementById('editor');
+    saveEditorRange();
+    if (!savedEditorRange || !editor.contains(savedEditorRange.startContainer)) return;
+
+    const before = document.createRange();
+    before.selectNodeContents(editor);
+    before.setEnd(savedEditorRange.startContainer, savedEditorRange.startOffset);
+    const prefix = before.toString();
+    const offset = findOuterBraceStart(prefix, prefix.length);
+    if (offset < 0) return;
+
+    // Find the end of the brace to resolve boundaries between formatted nodes.
+    const end = findTextBoundaryAtOffset(editor, offset + 1);
+    const highlight = highlightMatchedCharacter({ node: end.node, offset: end.offset - 1 }, randomHilightColor());
+    selectFlatTextRange(editor, offset, offset);
+    highlight?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function findDelimiterMatch(text, caret) {
+    const brackets = { '(': ')', '[': ']', '{': '}', ')': '(', ']': '[', '}': '{' };
+    const isQuote = char => char === '"' || char === "'";
+    const isUnescapedQuote = (char, offset) => {
+        if (!isQuote(char)) return false;
+        let index = offset;
+        while (index > 0 && text[index - 1] === '\\') index--;
+        return (offset - index) % 2 === 0;
+    };
+    const isDelimiter = offset => brackets[text[offset]] || isUnescapedQuote(text[offset], offset);
+    const start = isDelimiter(caret) ? caret : caret - 1;
+    if (!isDelimiter(start)) return null;
+
+    const char = text[start];
+    const quote = isQuote(char);
+    const partner = quote ? char : brackets[char];
+    const forward = quote ? start === caret : '([{'.includes(char);
+    const step = forward ? 1 : -1;
+    let depth = 0;
+    for (let index = start + step; index >= 0 && index < text.length; index += step) {
+        const current = text[index];
+        if (quote) {
+            if (current === char && isUnescapedQuote(current, index)) return { start, end: index };
+        } else if (current === char) {
+            depth++;
+        } else if (current === partner) {
+            if (depth === 0) return { start, end: index };
+            depth--;
+        }
+    }
+    return null;
+}
+
 function matchAndHighlightBrackets() {
   const editor = document.getElementById('editor');
   const selection = window.getSelection();
   
 
   const range = savedEditorRange;
-  if(range == null) return;
+  if (!range || !editor.contains(range.startContainer)) return;
   const cursorNode = range.startContainer;
   const cursorOffset = range.startOffset;
 
@@ -5256,55 +5332,17 @@ function matchAndHighlightBrackets() {
       break;
     }
   }
+  if (globalOffset === -1 && cursorNode.nodeType === Node.ELEMENT_NODE) {
+      const before = document.createRange();
+      before.selectNodeContents(editor);
+      before.setEnd(cursorNode, cursorOffset);
+      globalOffset = before.toString().length;
+  }
   if (globalOffset === -1) return;
 
-  const brackets = {
-    '(': ')', '[': ']', '{': '}', 
-    ')': '(', ']': '[', '}': '{'
-  };
-
-  const openSet = new Set(['(', '[', '{']);
-  const closeSet = new Set([')', ']', '}']);
-
-  const currentChar = text[globalOffset];
-  const previousChar = text[globalOffset - 1];
-  const char = brackets[currentChar] ? currentChar : previousChar;
-  const isOpening = openSet.has(char);
-  const matchChar = brackets[char];
-  const startOffset = brackets[currentChar] ? globalOffset : globalOffset - 1;
-
-  if (!matchChar) return;
-
-  // Stack-based matching
-  let stack = 0;
-  let matchOffset = -1;
-
-  if (isOpening) {
-    for (let i = startOffset + 1; i < text.length; i++) {
-      const c = text[i];
-      if (c === char) stack++;
-      else if (c === matchChar) {
-        if (stack === 0) {
-          matchOffset = i;
-          break;
-        } else stack--;
-      }
-    }
-  } else {
-    for (let i = startOffset - 1; i >= 0; i--) {
-      const c = text[i];
-      if (c === char) stack++;
-      else if (c === matchChar) {
-        if (stack === 0) {
-          matchOffset = i;
-          break;
-        } else stack--;
-      }
-    }
-  }
-
-  if (matchOffset === -1) return;
-
+  const match = findDelimiterMatch(text, globalOffset);
+  if (!match) return;
+  const { start: startOffset, end: matchOffset } = match;
 
   const color = randomHilightColor();
   if( startOffset > matchOffset) {
@@ -5372,7 +5410,10 @@ function selectFlatTextRange(root, startOffset, endOffset) {
 }
 
 function applyHighlightToMatch(startOffset, nodes, color) {
-  const match = findNodeAtOffset(startOffset, nodes);
+  highlightMatchedCharacter(findNodeAtOffset(startOffset, nodes), color);
+}
+
+function highlightMatchedCharacter(match, color) {
   if (!match ) return;
 
 
@@ -5383,6 +5424,7 @@ function applyHighlightToMatch(startOffset, nodes, color) {
   span.style.backgroundColor = color;
   span.className = "highlight";
   r1.surroundContents(span);
+  return span;
 }
 
 
@@ -5720,9 +5762,13 @@ document.addEventListener('keydown', function(event) {
         }
 
     } else if ( ctrlAltEquivalent(event) ) {
-        if (event.key.toLowerCase() === 'm') {
+        if (event.key.toLowerCase() === 'b') {
           event.preventDefault();
-          matchAndHighlightBrackets(); 
+          goToOuterBraceStart();
+        } else if (event.key.toLowerCase() === 'm') {
+          event.preventDefault();
+          saveEditorRange();
+          matchAndHighlightBrackets();
         } else if (event.key.toLowerCase() === 'l') {
             event.preventDefault();
             startVideoRecording();
@@ -6745,7 +6791,7 @@ function ensureImageAnnotationPopup() {
             flex-wrap: wrap;
             padding: 8px;
             border-bottom: 1px solid #bbb;
-            background: #fff;
+            background: var(--spectral-background);
         }
         #imageAnnotationPopup .image-annotation-palette {
             display: grid;
@@ -6783,7 +6829,7 @@ function ensureImageAnnotationPopup() {
             background: #d8d8d8;
         }
         #imageAnnotationCanvas {
-            background: #fff;
+            background: var(--spectral-background);
             box-shadow: 0 2px 12px rgba(0,0,0,0.25);
             touch-action: none;
             cursor: crosshair;
@@ -10954,7 +11000,7 @@ function showIndexPopup(index) {
     popup.style.top = '20%';
     popup.style.left = '50%';
     popup.style.transform = 'translateX(-50%)';
-    popup.style.background = 'white';
+    popup.style.background = 'var(--spectral-background)';
     popup.style.color = 'black';
     popup.style.padding = '16px';
     popup.style.border = '1px solid #ccc';
@@ -11209,7 +11255,7 @@ function showInputDialog(title, fields, callback = null, options = {}) {
         overlay.style.zIndex = 10000;
 
         const modal = document.createElement("div");
-        modal.style.background = "white";
+        modal.style.background = "var(--spectral-background)";
         modal.style.color = "black";
         modal.style.padding = "18px";
         modal.style.border = "1px solid #ccc";
@@ -11432,7 +11478,7 @@ function promptForFields(fieldNames, callback) {
 
     // Modal box
     const modal = document.createElement("div");
-    modal.style.background = "white";
+    modal.style.background = "var(--spectral-background)";
     modal.style.padding = "2em";
     modal.style.borderRadius = "10px";
     modal.style.boxShadow = "0 4px 20px #0005";
@@ -13484,7 +13530,7 @@ function replaceImagesInSelectionWithButtons() {
     s.textContent = `
       .image-button-reveal:focus { outline: 2px solid #66aaff; }
       @media print {
-        .image-button-reveal { background:#fff; border:1px solid #000; }
+        .image-button-reveal { background:#e3e3e3; border:1px solid #000; }
       }
     `;
     document.head.appendChild(s);
@@ -14070,7 +14116,7 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 
 
 <div id="textPopup" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4 id="popupTextAreaHeading">Text Input:</h4>
   <textarea id="popupTextarea" rows="12" cols="80" style="width:100%;"></textarea><br><br>
   <button id="popupTextOkButton" onclick="submitTextPopup()">OK</button>
@@ -14078,7 +14124,7 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 </div>
 
 <div id="diffNotesPopup" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
-     background:white; color:black; padding:12px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
+     background:var(--spectral-background); color:black; padding:12px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
   <h4 id="diffNotesHeader" style="cursor:move; margin:0 0 8px 0;">Note Diff</h4>
   <div class="diffnotes-toolbar">
     <label for="diffNotesGranularity">Granularity</label>
@@ -14097,43 +14143,43 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 </div>
 
 <div id="searchResults1"  style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4  id="searchResults1Header" style="cursor:move;">                        Search Results 1:                            </h4>
   <div id="searchResults1listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults2" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4  id="searchResults2Header" style="cursor:move;">                        Search Results 2:                            </h4>
   <div id="searchResults2listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults3" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4  id="searchResults3Header" style="cursor:move;">                        Search Results 3:                            </h4>
   <div id="searchResults3listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults4" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4  id="searchResults4Header" style="cursor:move;">                        Search Results 4:                            </h4>
   <div id="searchResults4listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults5" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4 id="searchResults5Header" style="cursor:move;">                        Search Results 5:                            </h4>
   <div id="searchResults5listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults6" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4 id="searchResults6Header" style="cursor:move;">                        Search Results 6:                            </h4>
   <div id="searchResults6listing"  class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
 </div>
 <div id="searchResults7"  style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4 id="searchResults7Header" style="cursor:move;">                        Search Results 7:                            </h4>
   <div id="searchResults7listing" class="searchResultsListing"></div>
   <button onclick="closeSearchResultPopup()">Close</button>
@@ -14141,7 +14187,7 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 
 
 <div id="stopRecordingPopup" style="display:none; position:fixed; top:20%; left:50%; transform:translateX(-50%);
-     background:white; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
+     background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
 <button onclick="stopRecording()" id="stopBtn">⏹️ Stop</button>
 </div>
 
@@ -14151,7 +14197,7 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 </div>
 
 <div id="cmdHelpPopup" style="display:none; position:fixed; top:8%; left:50%; transform:translateX(-50%);
-     background:#fff; color:#111; border:1px solid #ccc; padding:12px; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
+     background:var(--spectral-background); color:#111; border:1px solid #ccc; padding:12px; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
   <div id="cmdHelpHeader" style="cursor:move; display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:8px;">
     <strong>Command Popup Help</strong>
     <button onclick="closeCmdHelp()">Close</button>
@@ -14160,14 +14206,14 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
 </div>
 
 <div id="scaleImagePopup" style="display:none; position:fixed; top:25%; left:50%; transform:translateX(-50%);
-     background:white; padding:15px; border:1px solid #ccc; box-shadow:0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
+     background:var(--spectral-background); padding:15px; border:1px solid #ccc; box-shadow:0 4px 8px rgba(0,0,0,0.2); z-index:10000;">
   <label for="scaleImageInput">Scale images (%):</label>
   <input id="scaleImageInput" type="text" onkeydown="scaleImagePressEnter(event)" placeholder="e.g. 50" style="width: 60px; margin-left: 10px;">
   <button onclick="submitImageScaling()">OK</button>
   <button onclick="closeScaleImagePopup()">Cancel</button>
 </div>
 <div id="helpPopup" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
-     background:white; color:black; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;
+     background:var(--spectral-background); color:black; padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:10000;
      max-width: 600px; max-height: 80%; overflow-y: auto; font-family: monospace; font-size: 14px;">
   <strong> Spectral Keystroke Commands </strong><button onclick="closeHelp()">Close</button><br>
   <strong>Use '⌘' instead of 'Ctrl+Alt' on Mac</strong><pre>
@@ -14184,7 +14230,8 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
   Ctrl+[1-7]     Send selected text to the n-th search box
   Ctrl+Alt+1     Add explanation around selection
   Ctrl+Alt+l     Record webcam video into the editor
-  Ctrl+Alt+m     Match brackets (+ braces and parenthesis)
+  Ctrl+Alt+b     Move to the nearest enclosing opening brace
+  Ctrl+Alt+m     Match brackets, braces, parentheses, and quotes
   Ctrl+Alt+p     Scale selected or nearby picture(s)
   Ctrl+Alt+P     Iconize selected picture(s)
   F6             Copy selected editor HTML source to clipboard
@@ -14238,7 +14285,7 @@ Text Commands (Can be used with Javascript Eval):
 
 
 <div id="awsConfigPopup" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
-    background:white; color:black; padding:20px; border:1px solid #ccc; box-shadow:0 4px 8px rgba(0,0,0,0.2);
+    background:var(--spectral-background); color:black; padding:20px; border:1px solid #ccc; box-shadow:0 4px 8px rgba(0,0,0,0.2);
     z-index:10000; font-family:sans-serif; font-size:14px; width:300px;">
   <h3>AWS S3 Configuration</h3>
   <label>Access Key:</label><br>
