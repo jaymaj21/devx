@@ -61,12 +61,12 @@
             </div>
         </details>
 
-        <button onclick="execBold()" id="boldButton" title="Boldface the selection">B</button>
-        <button onclick="execItalic()" id="italicsButton" title="Italicize the selection">I</button>
-        <button onclick="execUnderline()" id="underlineButton" title="Underline the selection">U</button>
-        <button onclick="removeBold()" id="removeBoldButton" title="Remove boldface from selection">¬B</button>
-        <button onclick="removeItalics()" id="removeItalicsButton" title="Remove italics from selection">¬I</button>
-        <button onclick="removeUnderline('editor')" id="removeUnderlineButton" title="Remove underline from selection">¬U</button>
+        <button onclick="execBold()" id="boldButton" aria-pressed="false" title="Boldface the selection">B</button>
+        <button onclick="execItalic()" id="italicsButton" aria-pressed="false" title="Italicize the selection">I</button>
+        <button onclick="execUnderline()" id="underlineButton" aria-pressed="false" title="Underline the selection">U</button>
+        <button onclick="removeBold()" id="removeBoldButton" aria-pressed="false" title="Remove boldface from selection">¬B</button>
+        <button onclick="removeItalics()" id="removeItalicsButton" aria-pressed="false" title="Remove italics from selection">¬I</button>
+        <button onclick="removeUnderline('editor')" id="removeUnderlineButton" aria-pressed="false" title="Remove underline from selection">¬U</button>
         
         <button onclick="firstHalfBoldWords('editor')" title="Make left half of words bold faced"><strong>Bo</strong>ld</button>
         <button onclick="secondHalfBoldWords('editor')" title="Make right half of words bold faced">Bo<strong>ld</strong></button>
@@ -159,19 +159,19 @@
 
     <div class="toolbar">
         <input type="text" id="searchBox1" placeholder="Enter regex, press enter">
-        <button id="hlButton1" class="hlButton"> 🖍️</button>
+        <button id="hlButton1" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox2" placeholder="Enter regex, press enter">
-        <button id="hlButton2" class="hlButton"> 🖍️</button>
+        <button id="hlButton2" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox3" placeholder="Enter regex, press enter">
-        <button id="hlButton3" class="hlButton"> 🖍️</button>
+        <button id="hlButton3" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox4" placeholder="Enter regex, press enter">
-        <button id="hlButton4" class="hlButton"> 🖍️</button>
+        <button id="hlButton4" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox5" placeholder="Enter regex, press enter">
-        <button id="hlButton5" class="hlButton"> 🖍️</button>
+        <button id="hlButton5" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox6" placeholder="Enter regex, press enter">
-        <button id="hlButton6" class="hlButton"> 🖍️</button>
+        <button id="hlButton6" aria-pressed="false" class="hlButton"> 🖍️</button>
         <input type="text" id="searchBox7" placeholder="Enter regex, press enter">
-        <button id="hlButton7" class="hlButton"> 🖍️</button>
+        <button id="hlButton7" aria-pressed="false" class="hlButton"> 🖍️</button>
         <button onclick="showMultiRegexHighlightPopup()" title="Highlight multiple regexes (one per line)">🖍*</button>
     </div>
     <div class="toolbar" id="statusBar">
@@ -2277,6 +2277,14 @@ function selectText(containerid) {
     filter: invert(1);
 }
 
+/* The dark view inverts the entire page, including active tool indicators. */
+:root { --spectral-active-outline: #ff8000; }
+:root.spectral-dark { --spectral-active-outline: #007fff; }
+
+.toolbar :is(.hlButton, #boldButton, #italicsButton, #underlineButton, #removeBoldButton, #removeItalicsButton, #removeUnderlineButton)[aria-pressed="true"] {
+    box-shadow: inset 0 0 0 2px var(--spectral-active-outline);
+}
+
 #toggle-dark-mode[aria-pressed="true"] {
     outline: 2px solid currentColor;
     outline-offset: -3px;
@@ -2936,11 +2944,7 @@ let savedEditorRange = null;
         function execItalic() {
             if (savedEditorRange == null || savedEditorRange.collapsed) {
                italicsMode=!italicsMode;
-               if(italicsMode) {
-                     document.getElementById("italicsButton").style.borderColor = '#ff0000';
-               } else {
-                     document.getElementById("italicsButton").style.borderColor = '';                    
-               }
+               document.getElementById("italicsButton").setAttribute("aria-pressed", String(italicsMode));
             }
             applyInlineStyle({'fontStyle' : 'italic'}, 'editor');
         }
@@ -2954,11 +2958,7 @@ let savedEditorRange = null;
         function execBold() {
             if (savedEditorRange == null || savedEditorRange.collapsed) {
                boldMode=!boldMode;
-               if(boldMode) {
-                     document.getElementById("boldButton").style.borderColor = '#ff0000';
-               } else {
-                     document.getElementById("boldButton").style.borderColor = '';                    
-               }
+               document.getElementById("boldButton").setAttribute("aria-pressed", String(boldMode));
             }    
             applyInlineStyle({'fontWeight' : 'bold' }, 'editor');
         }
@@ -2967,11 +2967,7 @@ let savedEditorRange = null;
         {
             if (savedEditorRange == null || savedEditorRange.collapsed) {
                 underlineMode=!underlineMode;
-                if(underlineMode) {
-                      document.getElementById("underlineButton").style.borderColor = '#ff0000';
-                } else {
-                      document.getElementById("underlineButton").style.borderColor = '';                    
-                }
+                document.getElementById("underlineButton").setAttribute("aria-pressed", String(underlineMode));
             }
             applyInlineStyle({'textDecoration': 'underline solid'}, 'editor');
         }
@@ -2984,10 +2980,10 @@ let savedEditorRange = null;
         function toggleFixedHighlighterWhenEmptySelection(bgColor, btn) {
                  if(bgColor != null) {
                     for(var i = 1; i <= 7; ++i) {
-                        var abutton = document.getElementById("hlButton"+i).style.borderColor='';
+                        document.getElementById("hlButton"+i).setAttribute("aria-pressed", "false");
                     } 
                     if(currentFixedHighlighter == null) {
-                        btn.style.borderColor= '#ff0000';
+                        btn.setAttribute("aria-pressed", "true");
                         currentFixedHighlighter = bgColor;
                     } else {
                         currentFixedHighlighter = null;
@@ -4425,11 +4421,7 @@ function toggleEditable(isEditable) {
 function removeBold() {
     if (savedEditorRange == null || savedEditorRange.collapsed) {
                 removeBoldMode=!removeBoldMode;
-                if(removeBoldMode) {
-                      document.getElementById("removeBoldButton").style.borderColor = '#ff0000';
-                } else {
-                      document.getElementById("removeBoldButton").style.borderColor = '';                    
-                }
+                document.getElementById("removeBoldButton").setAttribute("aria-pressed", String(removeBoldMode));
          }
              
                   
@@ -4438,11 +4430,7 @@ function removeBold() {
 function removeItalics() {
            if (savedEditorRange == null || savedEditorRange.collapsed) {
                 removeItalicsMode=!removeItalicsMode;
-                if(removeItalicsMode) {
-                      document.getElementById("removeItalicsButton").style.borderColor = '#ff0000';
-                } else {
-                      document.getElementById("removeItalicsButton").style.borderColor = '';                    
-                }
+                document.getElementById("removeItalicsButton").setAttribute("aria-pressed", String(removeItalicsMode));
          }
              
                   
@@ -4456,11 +4444,7 @@ function removeUnderline(editableId) {
 function removeUnderlineHelper(editableId, editorRange) {
     if (editorRange == null || editorRange.collapsed) {
      removeUnderlineMode=!removeUnderlineMode;
-     if(removeUnderlineMode) {
-       document.getElementById("removeUnderlineButton").style.borderColor = '#ff0000';
-     } else {
-       document.getElementById("removeUnderlineButton").style.borderColor = '';                    
-     }
+     document.getElementById("removeUnderlineButton").setAttribute("aria-pressed", String(removeUnderlineMode));
      return;     
     } 
     const editor = document.getElementById(editableId);
