@@ -304,7 +304,7 @@ set embedded_content_on_single_line 0;
 set update_frozen 0;
 set global_tagsonly 0;
 set replace_existing_hyperlinks 1;
-set default_font "courier 10 normal";
+set default_font {Consolas 14};
 set disable_follow_target 0;
 
 array set external_hyperrefs {};
@@ -527,11 +527,16 @@ set autosyn_mode 0;
 set cmd_to_editor 1;
 set default_highlight "";
 set modified 0;
-set default_background white;
-set default_foreground black;
+namespace eval spectralTheme { variable dark 0 }
+set default_background #e3e3e3;
+set default_foreground #111111;
 set suppress_modified_events 0;
 set suppress_clean_modified_events 0;
-catch { set default_font [registry get $regroot default_font]};
+if {![catch {registry get $regroot default_font} savedDefaultFont]
+    && $savedDefaultFont ne "" && $savedDefaultFont ne "courier 10 normal"
+    && ![catch {font actual $savedDefaultFont}]} {
+    set default_font $savedDefaultFont
+}
 #catch { set default_background [registry get $regroot default_background]};
 #catch { set default_foreground [registry get $regroot default_foreground]};
 
@@ -1674,7 +1679,7 @@ proc quick_command_word {pos} {
 $menu.options add separator;
 $menu.options add command -label "Default Font" -command "setDefaultFont";
 $menu.options add command -label "Default Background" -command "setDefaultBackground";
-$menu.options add command -label "Invert Colors" -command "negateAll 1";
+$menu.options add checkbutton -label "Dark Mode" -variable ::spectralTheme::dark -command {spectralTheme::apply};
 $menu.options add checkbutton -label "Wrap Lines" \
     -variable wrapLines -command toggleWrap
 
@@ -2423,20 +2428,20 @@ proc addLineSuffix {} {
 }
 
 proc setDefaultBackground {} {
-   global default_background;
-   set newcolor [tk_chooseColor -initialcolor $default_background ];
-   if {$newcolor != ""} {
-       set default_background $newcolor;
-       .t configure -bg $newcolor;
-       
-       [.textFrame.overview component text] configure -bg $newcolor;
-       [.textFrame.overview component text] configure -foreground [negateColor $newcolor];
-       .t  configure -foreground [negateColor $newcolor];
-   }
+    global default_background default_foreground
+    set color [tk_chooseColor -initialcolor [.t cget -background]]
+    if {$color eq ""} return
+    set default_background $color
+    set default_foreground [spectralTheme::contrastingForeground $color]
+    foreach w [list .t [.textFrame.overview component text]] {
+        $w configure -background $default_background -foreground $default_foreground
+    }
 }
 
-
-
+proc spectralTheme::contrastingForeground {background} {
+    lassign [winfo rgb . $background] r g b
+    return [expr {299*$r + 587*$g + 114*$b > 32767500 ? "#111111" : "#eeeeee"}]
+}
 proc enlarge_font {num} {
     set current_font [.t cget -font]
     set fontsize $current_font;
@@ -2447,14 +2452,13 @@ proc enlarge_font {num} {
 }
 
 proc setDefaultFont {} {
-   global default_font;
-   set newfont [ChooseFont::ChooseFont $default_font];
-   if {$newfont != ""} {
-       set default_font $newfont;
-       .t configure -font $newfont;
-   }
+    global default_font
+    set newfont [::ChooseFont::ChooseFont [.t cget -font]]
+    if {$newfont ne ""} {
+        .t configure -font $newfont
+        set default_font [.t cget -font]
+    }
 }
-
 set fixed_boxes { 
 1 #f0f583
 2 #fd9f9f
@@ -2677,112 +2681,174 @@ proc negateColor {mycolor} {
  }
 
 
-proc negateWindow {w invert_tags} {
-
-   if {$invert_tags} {
-     $w configure -background [negateColor [$w cget  -background]];
-     $w configure -foreground [negateColor [$w cget  -foreground]];
-     set tags [$w tag names];
-     foreach tag $tags {
-       catch {$w tag configure $tag  -background [negateColor [$w tag cget $tag -background]];}
-       catch {$w tag configure $tag -foreground [negateColor [$w tag cget  $tag -foreground]];}
-     }
-   }
+namespace eval spectralTheme {
+    variable dark 0
+    variable widgets {}
+    variable sourceColors {}
+    variable surface #e3e3e3
+    variable foreground #111111
 }
 
+proc spectralTheme::displayColor {color} {
+    variable dark
+    if {!$dark || $color eq ""} { return $color }
+    return [negateColor $color]
+}
+
+# Present transformed colors to Tk while keeping the document's original
+# values available to tag lookups, HLT saves, and HTML exports.
+proc spectralTheme::textCommand {raw args} {
+    variable sourceColors
+    set prefix {}
+    set options {}
+    set operation [lindex $args 0]
+    if {$operation eq "tag"} {
+        set operation [lindex $args 1]
+        set tag [lindex $args 2]
+        if {$operation eq "delete"} {
+            set result [$raw {*}$args]
+            foreach tag [lrange $args 2 end] {
+                if {[dict exists $sourceColors $raw tag $tag]} {
+                    dict unset sourceColors $raw tag $tag
+                }
+            }
+            return $result
+        }
+        if {$tag eq "sel"} { tailcall $raw {*}$args }
+        set prefix [list tag $tag]
+        set options [lrange $args 3 end]
+    } else {
+        set prefix [list widget]
+        set options [lrange $args 1 end]
+    }
+    if {$operation ni {cget config configure}} { tailcall $raw {*}$args }
+
+    set key [lindex $options 0]
+    if {$key eq "-bg"} { set key -background }
+    if {$key eq "-fg"} { set key -foreground }
+    if {$operation eq "cget"} {
+        if {[dict exists $sourceColors $raw {*}$prefix $key]} {
+            return [dict get $sourceColors $raw {*}$prefix $key]
+        }
+        tailcall $raw {*}$args
+    }
+    if {[llength $options] < 2 || [llength $options] % 2} { tailcall $raw {*}$args }
+
+    set rendered [lrange $args 0 end-[llength $options]]
+    set original {}
+    foreach {option value} $options {
+        switch -- $option {
+            -bg { set option -background }
+            -fg { set option -foreground }
+        }
+        if {$option in {-background -foreground}} {
+            dict set original $option $value
+            set value [displayColor $value]
+        }
+        lappend rendered $option $value
+    }
+    set result [$raw {*}$rendered]
+    dict for {option value} $original {
+        dict set sourceColors $raw {*}$prefix $option $value
+    }
+    return $result
+}
+
+proc spectralTheme::attachText {widget} {
+    variable widgets
+    variable sourceColors
+    set raw ::spectralTheme::native$widget
+    foreach option {-background -foreground} {
+        dict set sourceColors $raw widget $option [$widget cget $option]
+    }
+    foreach tag [$widget tag names] {
+        if {$tag eq "sel"} continue
+        foreach option {-background -foreground} {
+            dict set sourceColors $raw tag $tag $option [$widget tag cget $tag $option]
+        }
+    }
+    rename ::$widget $raw
+    interp alias {} ::$widget {} ::spectralTheme::textCommand $raw
+    dict set widgets $widget $raw
+}
+
+proc spectralTheme::paintTree {widget} {
+    variable widgets
+    variable surface
+    variable foreground
+    if {![winfo exists $widget]} return
+    if {![dict exists $widgets $widget] && $widget ni {.t .t.t .textFrame.overview}} {
+        catch {$widget configure -background $surface}
+        catch {$widget configure -foreground $foreground}
+    }
+    foreach {option color} [list -insertbackground $foreground -activebackground $surface \
+        -activeforeground $foreground -troughcolor $surface -highlightbackground $surface \
+        -selectbackground [displayColor #6bced6] -selectforeground $foreground \
+        -inactiveselectbackground [displayColor #6bced6]] {
+        catch {$widget configure $option $color}
+    }
+    foreach child [winfo children $widget] { paintTree $child }
+}
+
+proc spectralTheme::paintSwatches {} {
+    variable surface
+    variable foreground
+    foreach {id color} [concat $::fixed_boxes [list 6 $::currentColor]] {
+        set field .searchFrame.search$id
+        set active [expr {$color eq $::default_highlight}]
+        if {$active} {
+            set background [displayColor $color]
+            set relief sunken
+        } else {
+            set background $surface
+            set relief flat
+        }
+        $field configure -background $background -foreground $foreground
+        [$field component entry] configure -background $background -foreground $foreground
+        [$field component label] configure -background [displayColor $color] -foreground $foreground -relief $relief
+    }
+    .searchFrame.color configure -background [displayColor $::currentColor] -foreground $foreground
+}
+
+proc spectralTheme::apply {} {
+    variable surface
+    variable foreground
+    variable sourceColors
+    set surface [displayColor #e3e3e3]
+    set foreground [displayColor #111111]
+    paintTree .
+    if {[llength [info commands ttk::style]]} {
+        foreach style {. TFrame TLabelframe TLabelframe.Label TLabel TButton TCheckbutton TScrollbar} {
+            ttk::style configure $style -background $surface -foreground $foreground -troughcolor $surface
+        }
+    }
+    dict for {raw values} $sourceColors {
+        dict for {option color} [dict get $values widget] {
+            $raw configure $option [displayColor $color]
+        }
+        if {[dict exists $values tag]} {
+            dict for {tag settings} [dict get $values tag] {
+                foreach {option color} $settings {
+                    $raw tag configure $tag $option [displayColor $color]
+                }
+            }
+        }
+    }
+    paintSwatches
+    set ::ctext_linemap_fg(.t) $foreground
+    catch {update_main_editor_linenumbers}
+}
+
+proc spectralTheme::paintNewWindow {window} {
+    if {[winfo exists $window] && $window ne "." && [winfo toplevel $window] eq $window} {
+        paintTree $window
+    }
+}
 
 proc negateAll {invert_tags} {
-    negateWindow .t $invert_tags;
-    set w [.textFrame.overview component text];
-    $w configure -state normal;
-    negateWindow $w $invert_tags;
-    $w configure -state disabled;
-
-    global default_foreground;
-    global default_background;
-    global cmd_bg;
-    set default_foreground [negateColor $default_foreground];
-    set default_background [negateColor $default_background];
-    set cmd_bg [negateColor $cmd_bg];
-    global fixed_boxes;
-    global currentColor;
-    array set colors {};
-    foreach {id col} $fixed_boxes {
-        set colors($id) [negateColor $col];
-    }
-
-
-    set fgcolor [ [.searchFrame.foreground component entry] get];
-    if {[llength $fgcolor]} {
-        [.searchFrame.foreground component entry] delete 0 end;
-        [.searchFrame.foreground component entry] insert 0 [negateColor $fgcolor];
-        [.searchFrame.foreground component entry] configure -foreground [negateColor $fgcolor];
-    }
-    set currentColor [negateColor $currentColor];
-    set colors(6) $currentColor;
-
-    set fixed_boxes {};
-    foreach i {1 2 3 4 5 6} {
-        append fixed_boxes $i " ";
-        append fixed_boxes [set colors($i)] " ";
-    }
-
-    foreach {id col} [array get colors] {
-       set bg [.searchFrame.search$id cget -background];
-       if {$bg == [negateColor $col]} {
-          .searchFrame.search$id configure -background $col;
-
-       } else {
-          .searchFrame.search$id configure -background $default_background;
-       }
-       [.searchFrame.search$id component label] configure -foreground $default_foreground
-       [.searchFrame.search$id component label] configure -background $col
-       [.searchFrame.search$id component label] configure -relief flat
-       bind [.searchFrame.search$id component label] <ButtonPress-1> "highlightSelectedString 1 $id $col"
-       bind [.searchFrame.search$id component label] <ButtonPress-3> "searchButtonMenu $id;break;";
-       bind [.searchFrame.search$id component label] <ButtonPress-2> "searchButtonMenu $id;break;";
-       bind [.searchFrame.search$id component entry] <Up> "searchString -1 $id $col"
-       bind [.searchFrame.search$id component entry] <Down> "searchString 1 $id $col"
-       bind [.searchFrame.search$id component entry] <Control-Up> "searchString -2 $id $col; break;"
-       bind [.searchFrame.search$id component entry] <Control-Down> "searchString 2 $id $col; break;"
-    }
-    global default_highlight;
-    if {$default_highlight != ""} {
-       set default_highlight [negateColor $default_highlight]
-    }
-
-    .searchFrame configure -background [negateColor [.searchFrame cget -background]];
-    .searchFrame.color configure -background [negateColor [.searchFrame.color cget -background]];
-    .searchFrame.color configure -foreground [negateColor [.searchFrame.color cget -foreground]];
-    .t.l configure -background [negateColor [.t.l cget -background]];
-    if {[catch {.t.l configure -foreground [negateColor [.t.l cget -foreground]]}]} {
-        catch {set ::ctext_linemap_fg(.t) [negateColor $::ctext_linemap_fg(.t)]}
-    }
-
-    .searchFrame.font configure -background [negateColor [.searchFrame.font cget -background]];
-    #.searchFrame.font configure -foreground [negateColor [.searchFrame.font cget -foreground]];
-    [.searchFrame.font component label] configure -background [negateColor [[.searchFrame.font component label] cget -background]];
-    [.searchFrame.font component label] configure -foreground [negateColor [[.searchFrame.font component label] cget -foreground]];
-    
-    .searchFrame.codeMode configure -foreground [negateColor [.searchFrame.codeMode cget -foreground]];
-    .searchFrame.codeMode configure -background [negateColor [.searchFrame.codeMode cget -background]];
-    
-    
-    .searchFrame.foreground configure -background [negateColor [.searchFrame.foreground cget -background]];
-    #.searchFrame.foreground configure -foreground [negateColor [.searchFrame.foreground cget -foreground]];
-    [.searchFrame.foreground component label] configure -background [negateColor [[.searchFrame.foreground component label] cget -background]];
-     [.searchFrame.foreground component label] configure -foreground [negateColor [[.searchFrame.foreground component label] cget -foreground]];
-
-    .textFrame.overview configure -background [negateColor [.textFrame.overview cget -background]];
-    .textFrame.overview configure -foreground [negateColor [.textFrame.overview cget -foreground]];
-    [.textFrame.overview component label] configure -background [negateColor [[.textFrame.overview component label] cget -background]];
-
-    . configure -background [negateColor [. cget -background]];
-    global quickCommand;
-    $quickCommand configure -background [negateColor [$quickCommand cget -background]];
-    [$quickCommand component label] configure -background [negateColor [[$quickCommand component label] cget -background]];
-    [$quickCommand component label] configure -foreground [negateColor [[$quickCommand component label] cget -foreground]];
-
+    if {!$invert_tags} return
+    set ::spectralTheme::dark [expr {!$::spectralTheme::dark}]
+    spectralTheme::apply
 }
 
 set popup_search_default_bg "#fff2a8";
@@ -3099,61 +3165,19 @@ proc process_choice_example {w args} {
 #show_choice choices {a b c d} {rfolders} {{Choose Option}} process_choice_example 100 {};
 #show_text_input imagescale "-resize 100%" "Resize Scale" process_input_example 200 200 {}  {};
 proc clearDefaultHighlight {} {
-    global default_highlight;
-    global default_background;
-    global fixed_boxes;
-    global currentColor;
-     
-    # Reset all the labels;
-    foreach {idx colx} $fixed_boxes {
-       .searchFrame.search$idx configure -background  $default_background; 
-       [.searchFrame.search$idx component label] configure -background $colx;
-    }
-
-    .searchFrame.search6 configure -background  $default_background; 
-    [.searchFrame.search6 component label] configure -background $currentColor;
-
-    set default_highlight "";
-
+    set ::default_highlight ""
+    spectralTheme::paintSwatches
 }
+
 proc setDefaultHighlight {id} {
-    #puts stderr "setDefaultHighlight $id";
-    global default_highlight;
-    global default_background;
-    global fixed_boxes;
-    global currentColor;
-    array set preset_colors $fixed_boxes;
     if {$id == 6} {
-        set col $currentColor;
+        set color $::currentColor
     } else {
-        set col [set preset_colors($id)];
+        set color [dict get $::fixed_boxes $id]
     }
-    
-    # Reset all the labels;
-    foreach {idx colx} $fixed_boxes {
-       .searchFrame.search$idx configure -background  $default_background; 
-       [.searchFrame.search$idx component label] configure -background $colx;
-       [.searchFrame.search$idx component label] configure -relief flat;
-    }
-
-    .searchFrame.search6 configure -background  $default_background; 
-    [.searchFrame.search6 component label] configure -background $currentColor;
-    [.searchFrame.search6 component label] configure -relief flat;
-    
-
-    if {$col == $default_highlight} {
-        .searchFrame.search$id configure -background $default_background;
-       [.searchFrame.search$id component label] configure -background $col;
-       [.searchFrame.search$id component label] configure -relief flat;
-       set default_highlight "";
-    } else {
-         .searchFrame.search$id configure -background $col;
-       [.searchFrame.search$id component label] configure -background $col;
-       [.searchFrame.search$id component label] configure -relief sunken;
-       set default_highlight $col;
-    }
+    set ::default_highlight [expr {$color eq $::default_highlight ? "" : $color}]
+    spectralTheme::paintSwatches
 }
-
 
 foreach {id col} $fixed_boxes {
   iwidgets::entryfield .searchFrame.search$id -labeltext "Highlighter $id" -labelpos n -command  "searchString 1 $id $col" -width 25   -foreground #101010 -insertbackground blue -labelfont {Consolas 10} -background $default_background;
@@ -7636,19 +7660,8 @@ proc hlt:restore {w save args} \
                 }
             }
             BG {
-                if {$pass == 2} {
-                    set currentBackground [$w cget -background];
-                    if {[negateColor $currentBackground] != [negateColor $value]} {
-                        $w configure -background $value;
-                        set fg [negateColor $value];
-                   
-                        $w configure -foreground $fg;
-                        if {$fg == "#ffffff" || $fg == "#FFFFFF"} {
-                            if {!$inOverview} {
-                                negateAll 0;
-                            }
-                        }
-                    }
+                if {$pass == 2 && $value ne [$w cget -background]} {
+                    $w configure -background $value -foreground [spectralTheme::contrastingForeground $value]
                 }
             }
             DF {
@@ -9299,11 +9312,7 @@ proc show_current_view_on_overview {} {
      $w tag remove cursor 1.0 end;
 
      $w tag configure viewmarker -background red;
-     if {[negateColor [$w cget -background]] == "#ffffff"} {
-        $w tag configure viewbg -background #222222;
-     } else {
-        $w tag configure viewbg -background #dddddd;
-     }
+     $w tag configure viewbg -background #dddddd;
      $w tag configure cursor -background blue;
 
 
@@ -9369,6 +9378,22 @@ proc ctext::useCanvasLinemap {win} {
     catch {pack forget $win.l}
     catch {destroy $win.l}
     canvas $win.l -width 40 -background $bg -highlightthickness 0 -takefocus 0 -cursor arrow
+    if {$::spectral_has_real_ctext} {
+        ctext::getAr $win config configAr
+        # ctext's font handler also configures its text gutter. Our canvas
+        # gutter reads the editor font when it redraws, so only update the text.
+        set fontHandler [lsearch -exact -index 1 [lmap {values flag handler} $configAr(argTable) {
+            list $values $flag $handler
+        }] -font]
+        if {$fontHandler >= 0} {
+            lset configAr(argTable) [expr {3 * $fontHandler + 2}] {
+                $self._t configure -font $value
+                set configAr(-font) $value
+                ctext::linemapUpdate $self
+                break
+            }
+        }
+    }
     set ::ctext_linemap_fg($win) $fg
     if {[winfo exists $win.t]} {
         pack $win.l -side left -fill y -before $win.t
@@ -9845,7 +9870,7 @@ proc quickCommandExec {} {
       #loadOverview;
       $target yview end;
       if {"$target" != ".t" && !$stay_in_quick_command} {
-         [.topFrame.quickCommand component entry] configure -background white;
+         [.topFrame.quickCommand component entry] configure -background $::spectralTheme::surface;
           focus .t.t;
       }
     }  
@@ -14971,7 +14996,6 @@ proc highlightCurrent {textwidget pos} {
     
     global default_highlight;
     global default_background;
-    set background_code [colorCode $default_background];
     set afont [[.searchFrame.font component entry] get];
     set foreground [[.searchFrame.foreground component entry] get];
      set occurrence_count 0;
@@ -14980,9 +15004,6 @@ proc highlightCurrent {textwidget pos} {
         set tagname "";
         if {$default_highlight == ""} {
         set col [randomLightHighlightColor];
-        if {$background_code == "#000000"} {
-           set col [negateColor $col];
-        }
           set tagname "U[uuid::uuid generate]";
           $textwidget tag configure $tagname -background $col;
           lappend highlight_colors $tagname;
@@ -16840,7 +16861,7 @@ catch {package require tile}                    ;# Not needed, but looks better
     entry $S(W).efont -textvariable ::ChooseFont::S(font) ;# -state disabled
     entry $S(W).estyle -textvariable ::ChooseFont::S(style) ;# -state disabled
     entry $S(W).esize -textvariable ::ChooseFont::S(size) -width 0 \
-        -validate key -vcmd {string is double %P}
+        -validate key -vcmd {string is integer %P}
  
     ${tile}::scrollbar $S(W).sbfonts -command [list $S(W).lfonts yview]
     listbox $S(W).lfonts -listvariable ::ChooseFont::S(fonts) -height 7 \
@@ -16895,10 +16916,10 @@ catch {package require tile}                    ;# Not needed, but looks better
     grid $WS - - - - -sticky news -row 100 -column 3
     grid rowconfigure $S(W) 101 -minsize 30
  
-    trace variable ::ChooseFont::S(size) w ::ChooseFont::Tracer
-    trace variable ::ChooseFont::S(style) w ::ChooseFont::Tracer
-    trace variable ::ChooseFont::S(font) w ::ChooseFont::Tracer
     ::ChooseFont::Init $defaultFont
+    trace add variable ::ChooseFont::S(size) write ::ChooseFont::Tracer
+    trace add variable ::ChooseFont::S(style) write ::ChooseFont::Tracer
+    trace add variable ::ChooseFont::S(font) write ::ChooseFont::Tracer
     tkwait window $S(W)
     trace remove variable ::ChooseFont::S(size) write ::ChooseFont::Tracer
     trace remove variable ::ChooseFont::S(style) write ::ChooseFont::Tracer
@@ -16907,7 +16928,11 @@ catch {package require tile}                    ;# Not needed, but looks better
  }
  
  proc ::ChooseFont::Done {ok} {
-    if {! $ok} {set ::ChooseFont::S(result) ""}
+    if {$ok} {
+        ::ChooseFont::Show
+    } else {
+        set ::ChooseFont::S(result) ""
+    }
     destroy $::ChooseFont::S(W)
  }
  proc ::ChooseFont::Init {{defaultFont ""}} {
@@ -16971,7 +16996,7 @@ proc ::ChooseFont::Tracer {var1 var2 op} {
             # unless in the font size list
             set n [lsearch -glob $S(${var}s,lcase) "$value*"]
             set bad 1
-            if {$var ne "size" || ! [string is double -strict $value]} {
+            if {$var ne "size" || ! [string is integer -strict $value]} {
                 set nstate disabled
             }
         }
@@ -21757,12 +21782,12 @@ proc toggleTopFrames {} {
 
 bind .t <Escape> {
    focus [.topFrame.quickCommand component entry]
-   [.topFrame.quickCommand component entry] configure -background lightblue;
+   [.topFrame.quickCommand component entry] configure -background [spectralTheme::displayColor lightblue];
     set stay_in_quick_command 0;
     }
 
 bind [.topFrame.quickCommand component entry] <Escape> {
-   [.topFrame.quickCommand component entry] configure -background white;
+   [.topFrame.quickCommand component entry] configure -background $::spectralTheme::surface;
    set stay_in_quick_command 0;
   focus .t.t;
 }
@@ -21832,7 +21857,7 @@ bind [.topFrame.quickCommand component entry] <Key-p> {
 }
 
 bind [.topFrame.quickCommand component entry] <ButtonRelease-1> {
-    [.topFrame.quickCommand component entry] configure -background #f1aca5
+    [.topFrame.quickCommand component entry] configure -background [spectralTheme::displayColor #f1aca5]
     set stay_in_quick_command 1;
 }
 
@@ -21854,7 +21879,16 @@ proc init_spectral {} {
     endProgrammaticTextChange .t 1;
  }
 
-init_spectral; 
+if {$::spectral_has_real_ctext} {
+    spectralTheme::attachText .t._t
+} else {
+    spectralTheme::attachText .t.t
+}
+spectralTheme::attachText [.textFrame.overview component text]
+spectralTheme::apply
+bind all <Map> "+spectralTheme::paintNewWindow %W"
+
+init_spectral;
 
 
 if {[info exists ::argv] && [llength $::argv]} {
