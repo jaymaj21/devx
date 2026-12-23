@@ -70,9 +70,9 @@
         
         <button onclick="firstHalfBoldWords('editor')" title="Make left half of words bold faced"><strong>Bo</strong>ld</button>
         <button onclick="secondHalfBoldWords('editor')" title="Make right half of words bold faced">Bo<strong>ld</strong></button>
-        <button onclick="target()" title="Set target">🎯</button>
-        <button onclick="link()" title="Create link to target">[🔗]</button>    
-        <button onclick="xlink()" title="Create external link">ext🔗</button> 
+        <button onclick="target()" onmousedown="event.preventDefault()" title="Set target">🎯</button>
+        <button onclick="link()" onmousedown="event.preventDefault()" title="Create link to target">[🔗]</button>
+        <button onclick="xlink()" onmousedown="event.preventDefault()" title="Create external link">ext🔗</button>
         <button onclick="clearFormattingInSelection()" title="Clear highlighting/formatting from selection">Clear Formatting</button>
         <input type="color" id="editorBgColor" title="Editor Background Color" value="#e3e3e3">
         <button onclick="setDefaultFont()" title="Set default font and size">𝒟ℱ</button>
@@ -181,6 +181,195 @@
 <br/>
 
 <script id="inline-script">
+let activeSpeech = null;
+
+function setSpeechButtonState(targetId, speaking) {
+    const button = targetId && document.getElementById(targetId + '-read-aloud');
+    if (button) {
+        button.textContent = speaking ? 'Stop reading' : 'Read aloud';
+        button.setAttribute('aria-pressed', String(speaking));
+    }
+    const stopButton = document.getElementById('stopSpeakingBtn');
+    if (stopButton) stopButton.style.display = speaking ? 'block' : 'none';
+}
+
+function reportSpeechStatus(message) {
+    if (typeof setStatus === 'function') setStatus(message);
+}
+
+function cancelSpeech() {
+    const previous = activeSpeech;
+    activeSpeech = null;
+    if (previous) setSpeechButtonState(previous.targetId, false);
+    window.speechSynthesis?.cancel();
+}
+
+function speakText(text, targetId = '') {
+    text = String(text || '').trim();
+    if (!text) {
+        reportSpeechStatus('No text to read aloud.');
+        return;
+    }
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance !== 'function') {
+        reportSpeechStatus('Speech synthesis is not available.');
+        return;
+    }
+    cancelSpeech();
+    const utterance = new SpeechSynthesisUtterance(text);
+    const run = { utterance, targetId };
+    activeSpeech = run;
+    setSpeechButtonState(targetId, true);
+    const finish = message => {
+        if (activeSpeech !== run) return;
+        activeSpeech = null;
+        setSpeechButtonState(targetId, false);
+        reportSpeechStatus(message);
+    };
+    utterance.onend = () => finish('Finished reading aloud.');
+    utterance.onerror = () => finish('Could not read the text aloud.');
+    try {
+        window.speechSynthesis.speak(utterance);
+        reportSpeechStatus('Reading aloud.');
+    } catch (_) {
+        finish('Could not read the text aloud.');
+    }
+}
+
+function togglePopupSpeech(targetId) {
+    if (activeSpeech?.targetId === targetId) {
+        stopSpeaking();
+        return;
+    }
+    const target = document.getElementById(targetId);
+    if (!target) return;
+    speakText(target.matches('textarea,input') ? target.value : (target.innerText || target.textContent), targetId);
+}
+
+function stopSpeaking() {
+    cancelSpeech();
+    reportSpeechStatus('Speech stopped.');
+}
+
+function stopPopupSpeech(targetId) {
+    if (activeSpeech?.targetId === targetId) stopSpeaking();
+}
+
+function createPopupReadAloudButton(targetId) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = targetId + '-read-aloud';
+    button.textContent = 'Read aloud';
+    button.title = 'Read the popup text aloud; click again to stop';
+    button.setAttribute('aria-pressed', 'false');
+    button.addEventListener('click', () => togglePopupSpeech(targetId));
+    return button;
+}
+
+function snippetToGetGithubDiffContent() {
+  return 'copy(document.getElementById("diff-content-parent").outerHTML)';
+}
+
+(() => {
+  const root = typeof globalThis !== "undefined" ? globalThis : window;
+  const STATE_KEY = "__cmdBaselineSnapshot__";
+
+  function collectFunctionEntries(maxDepth = 2) {
+    const seen = new Set();
+    const entries = new Map(); // path -> { name, path, fn }
+
+    function walk(obj, prefix, depth) {
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+      if (seen.has(obj) || depth > maxDepth) return;
+      seen.add(obj);
+
+      let keys = [];
+      try {
+        keys = Object.getOwnPropertyNames(obj);
+      } catch {
+        return;
+      }
+
+      for (const key of keys) {
+        if (key === STATE_KEY || key === "arguments" || key === "caller") continue;
+
+        let val;
+        try {
+          val = obj[key];
+        } catch {
+          continue; // skip restricted getters (e.g. location/frames/DOM props)
+        }
+
+        const path = prefix ? `${prefix}.${key}` : key;
+
+        if (typeof val === "function") {
+          if (!entries.has(path)) {
+            entries.set(path, { name: key, path, fn: val });
+          }
+        } else if (
+          val &&
+          typeof val === "object" &&
+          depth < maxDepth &&
+          // Avoid crawling huge built-in namespaces unless needed
+          !["Math", "JSON", "Intl", "Atomics", "Reflect"].includes(key)
+        ) {
+          walk(val, path, depth + 1);
+        }
+      }
+    }
+
+    walk(root, "", 0);
+    return entries;
+  }
+
+  // Capture initial baseline once (idempotent if re-evaluated)
+  if (!root[STATE_KEY]) {
+    const initial = collectFunctionEntries(1); // depth 1 = globals + 1 level of namespaces
+    root[STATE_KEY] = new Set(initial.keys());
+  }
+
+  root.resetCommandBaseline = function resetCommandBaseline(maxDepth = 1) {
+    const snap = collectFunctionEntries(maxDepth);
+    root[STATE_KEY] = new Set(snap.keys());
+    return root[STATE_KEY].size;
+  };
+
+  root.commands = function commands(substring = "", {
+    includeBuiltIns = true,
+    maxDepth = 1,
+    format = "names", // "names" | "tagged" | "entries"
+  } = {}) {
+    const needle = String(substring).toLowerCase();
+    const baseline = root[STATE_KEY] || new Set();
+    const current = collectFunctionEntries(maxDepth);
+
+    const results = [];
+    for (const [path, entry] of current.entries()) {
+      if (path === "commands" || path === "resetCommandBaseline") continue;
+      if (!entry.name.toLowerCase().includes(needle) && !path.toLowerCase().includes(needle)) {
+        continue;
+      }
+
+      const isBuiltIn = baseline.has(path);
+      if (!includeBuiltIns && isBuiltIn) continue;
+
+      if (format === "entries") {
+        results.push({ ...entry, source: isBuiltIn ? "built-in" : "added" });
+      } else if (format === "tagged") {
+        results.push(`${path} [${isBuiltIn ? "built-in" : "added"}]`);
+      } else {
+        results.push(path);
+      }
+    }
+
+    return results.sort((a, b) => {
+      const sa = typeof a === "string" ? a : a.path;
+      const sb = typeof b === "string" ? b : b.path;
+      return sa.localeCompare(sb);
+    });
+  };
+})();
+
+
 document.addEventListener('DOMContentLoaded', () => {
     const chooser = document.getElementById('fontChooser');
     const browse = document.getElementById('browse-fonts');
@@ -330,6 +519,7 @@ function submitTextPopup() {
 }
 
 function closeTextPopup() {
+    stopPopupSpeech('popupTextarea');
     const popup = document.getElementById('textPopup');
     const textarea = document.getElementById('popupTextarea');
     const okButton = document.getElementById('popupTextOkButton');
@@ -395,6 +585,7 @@ function ensurePopupTextSearchControls(popupId, targetId, insertBeforeId = targe
         <span id="${popupSearchControlId(targetId, 'count')}" class="popup-text-search-count"></span>
     `;
 
+    if (targetId !== 'popupTextarea') bar.appendChild(createPopupReadAloudButton(targetId));
     const before = document.getElementById(insertBeforeId) || target;
     popup.insertBefore(bar, before);
 
@@ -971,6 +1162,7 @@ function showTextPopup(callback, heading, initialText = '') {
         callback = null;
     }
 
+    stopPopupSpeech('popupTextarea');
     textPopupCallback = callback;
     const popup = document.getElementById('textPopup');
     const textarea = document.getElementById('popupTextarea');
@@ -1054,7 +1246,7 @@ function hydrateEditorControls(root = document.getElementById('editor')) {
         const id = anchor.getAttribute('data-select-id');
         if (id) {
             anchor.setAttribute('href', '#' + id);
-            anchor.setAttribute("onclick", "selectText('" + id + "'); return false;");
+            anchor.setAttribute('onclick', 'selectText(' + JSON.stringify(id) + '); return false;');
             anchor.onclick = function(event) {
                 event.preventDefault();
                 selectText(id);
@@ -1692,6 +1884,7 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 function closeDiffNotesPopup() {
+    stopPopupSpeech('diffNotesBody');
     const popup = document.getElementById('diffNotesPopup');
     if (popup) popup.style.display = 'none';
     showTools();
@@ -2237,7 +2430,7 @@ function selectText(containerid) {
         element = document.getElementById(containerid);
         if (element != null)
         {
-            range.selectNode(element);
+            selectLinkTargetRange(range, element);
             window.getSelection().removeAllRanges();
             window.getSelection().addRange(range);
             element.scrollIntoView();
@@ -2263,7 +2456,7 @@ function selectText(containerid) {
   font-style: small;
 }
 /* Invert the rendered view so saved markup and custom swatch values stay intact. */
-:root { --spectral-background: #e3e3e3; }
+:root { --spectral-background: #e3e3e3; --spectral-editor-font: Consolas, "Courier New", monospace; }
 
 :root.spectral-dark {
     background: var(--spectral-background);
@@ -2318,6 +2511,7 @@ function selectText(containerid) {
   }
         
         .searchResultsListing {
+          font-family: var(--spectral-editor-font);
           max-height: 300px;       /* or any height you prefer */
            max-width: 500px;       /* or any width you prefer */
           overflow-y: auto;
@@ -2389,7 +2583,7 @@ function selectText(containerid) {
 
         .editor {
             background-color: var(--spectral-background);
-            font-family: Consolas, 'Courier New', monospace;
+            font-family: var(--spectral-editor-font);
             font-size: medium;
             border: 1px solid #ccc;
             min-height: 600px;
@@ -2656,7 +2850,7 @@ function selectText(containerid) {
   color: #111;
   padding: 6px;
   margin: 0 0 8px 0;
-  font-family: Consolas, "Courier New", monospace;
+  font-family: var(--spectral-editor-font);
   font-size: 13px;
   line-height: 1.35;
 }
@@ -2667,6 +2861,14 @@ function selectText(containerid) {
 
 .popup-overlay-temp-highlight {
   border-radius: 2px;
+}
+
+#popupTextarea,
+#input-popup-modal input,
+#input-popup-modal textarea,
+.cmdhelp-body pre,
+.searchResultsListing pre {
+  font-family: var(--spectral-editor-font);
 }
 
 .popup-search-text-input::selection {
@@ -2681,7 +2883,7 @@ function selectText(containerid) {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
-  font-family: Consolas, "Courier New", monospace;
+  font-family: var(--spectral-editor-font);
   font-size: 13px;
   line-height: 1.35;
   border: 1px solid #d0d0d0;
@@ -2708,6 +2910,7 @@ function selectText(containerid) {
 }
 
 .cmdhelp-body {
+  font-family: var(--spectral-editor-font);
   width: min(860px, 82vw);
   max-height: 70vh;
   overflow: auto;
@@ -2745,7 +2948,7 @@ function selectText(containerid) {
 }
 
 .cmdhelp-section code {
-  font-family: Consolas, "Courier New", monospace;
+  font-family: var(--spectral-editor-font);
   color: #111;
   background: #f2f2f2;
   padding: 1px 4px;
@@ -4150,6 +4353,7 @@ function scopeCssSelectorToEditor(selector) {
     const trimmed = selector.trim();
     if (!trimmed) return '';
     if (trimmed.startsWith('#editor')) return trimmed;
+    if (trimmed === '.editor' || trimmed.startsWith('.editor ')) return '#editor' + trimmed.slice('.editor'.length);
     if (trimmed === 'body' || trimmed === 'html' || trimmed === ':root') return '#editor';
     if (trimmed.startsWith('body ')) return '#editor ' + trimmed.slice(5);
     if (trimmed.startsWith('html ')) return '#editor ' + trimmed.slice(5);
@@ -4219,8 +4423,14 @@ function scopeCssTextToEditor(cssText) {
 function importEditorCssFromLoadedDocument(doc, append = false) {
     if (!append) removeImportedEditorCss();
 
+    const source = doc.getElementById('editor');
+    const ownBaseStyle = doc.getElementById('inline-style');
+    const standaloneSave = source?.hasAttribute('data-spectral-standalone') ||
+        ownBaseStyle?.textContent.includes('#editor.svg-pan-mode');
     const cssTexts = Array.from(doc.querySelectorAll('style'))
-        .map(style => style.textContent || '')
+        .filter(style => !source?.contains(style) && !(standaloneSave && style === ownBaseStyle))
+        .map(style => style.id === IMPORTED_EDITOR_CSS_STYLE_ID
+            ? style.textContent : scopeCssTextToEditor(style.textContent || ''))
         .filter(text => text.trim().length > 0);
 
     if (cssTexts.length === 0) return 0;
@@ -4229,9 +4439,9 @@ function importEditorCssFromLoadedDocument(doc, append = false) {
     if (!style) {
         style = document.createElement('style');
         style.id = IMPORTED_EDITOR_CSS_STYLE_ID;
-        document.head.appendChild(style);
+        document.getElementById('inline-style').after(style);
     }
-    style.textContent += '\n' + cssTexts.map(scopeCssTextToEditor).join('\n');
+    style.textContent += (style.textContent ? '\n' : '') + cssTexts.join('\n');
     return cssTexts.length;
 }
 
@@ -4317,6 +4527,11 @@ document.getElementById('fileLoader').addEventListener('change', async function(
         } else {
             // Opening documents replaces the editor, combining this batch in order.
             editor.replaceChildren(fragment);
+            if (loaded.length === 1 && loaded[0].doc) {
+                const source = loaded[0].doc.getElementById('editor');
+                if (source.hasAttribute('style')) editor.setAttribute('style', source.getAttribute('style'));
+                else editor.removeAttribute('style');
+            }
             removeImportedEditorCss();
             for (const item of loaded) {
                 if (item.doc) importEditorCssFromLoadedDocument(item.doc, true);
@@ -5075,6 +5290,7 @@ const editor = document.getElementById('editor');
 document.addEventListener('click', handleDiffNotesPickClick, true);
 document.addEventListener('click', handleUuidPickClick, true);
 installSvgPanMode(editor);
+editor.addEventListener('click', handleSvgTextEditClick, true);
 editor.addEventListener('keydown', saveEditorRange);
 editor.addEventListener('click', saveEditorRange);
 editor.addEventListener('click', insertCursorOnMouseDown);
@@ -5544,6 +5760,7 @@ function setWriteToClipboardWhileSaving(trueOrFalse)
 function saveInnerHtmlLocally() {
     const editorClone = document.getElementById('editor').cloneNode(true);
     materializeEmbeddedVideoSources(editorClone);
+    editorClone.setAttribute('data-spectral-standalone', 'true');
     const editorContent = editorClone.outerHTML;
 
     // Choose your desired filename programmatically
@@ -5563,14 +5780,22 @@ function saveInnerHtmlLocally() {
     if (styleEl)  { headParts.push(styleEl.outerHTML);  }
     if (importedStyleEl) { headParts.push(importedStyleEl.outerHTML); }
     if (scriptEl) { headParts.push(scriptEl.outerHTML); }
-    if (textPopupEl) { bodyParts.push(textPopupEl.outerHTML); }
+    if (textPopupEl) {
+        const popupClone = textPopupEl.cloneNode(true);
+        const readButton = popupClone.querySelector('#popupTextarea-read-aloud');
+        if (readButton) {
+            readButton.textContent = 'Read aloud';
+            readButton.setAttribute('aria-pressed', 'false');
+        }
+        bodyParts.push(popupClone.outerHTML);
+    }
 
 
 
     // Wrap however you like; here we place assets before the editor div
-    let combinedContent = `<head>\n<meta charset="UTF-8">\n${headParts.join('\n')}\n</head>\n<body>\n${bodyParts.join('\n')}\n${editorContent}\n</body>`;
+    let combinedContent = `<head>\n<meta charset="UTF-8">\n<meta name="viewport" content="width=device-width, initial-scale=1.0">\n${headParts.join('\n')}\n</head>\n<body>\n${bodyParts.join('\n')}\n${editorContent}\n</body>`;
     /////////////////
-    const blob = new Blob(["<html>\n"+combinedContent+"\n</html>"], { type: 'text/html' });
+    const blob = new Blob(["<!DOCTYPE html>\n<html>\n"+combinedContent+"\n</html>"], { type: 'text/html' });
     const downloadLink = document.createElement('a');
     
     downloadLink.href = URL.createObjectURL(blob);
@@ -5836,7 +6061,6 @@ document.addEventListener('keydown', function(event) {
             return; // Let it behave normally elsewhere
         } 
         
-        event.preventDefault();
         handleBraceKey(event);
      }
      else if (cursors.length == 0 && event.key === 'Tab') {
@@ -6929,6 +7153,74 @@ function getPreferredCanvasMimeForImage(imgEl) {
     return match ? match[1].toLowerCase() : 'image/png';
 }
 
+function quickfixGitHubDiff(root = document.getElementById('editor')) {
+    if (!root) return 0;
+
+    // 1. If GitHub pasted a diff table, extract row text/markers per row.
+    const rows = Array.from(root.querySelectorAll('tr'));
+    let lines = [];
+
+    if (rows.length > 0) {
+        lines = rows.map(tr => {
+            const marker =
+                tr.querySelector('[data-code-marker]')?.getAttribute('data-code-marker') ||
+                tr.querySelector('.blob-code-marker')?.textContent?.trim() ||
+                '';
+            const codeEl =
+                tr.querySelector('.blob-code-inner, .blob-code, td:last-child') || tr;
+            const codeText = (codeEl.textContent || '').replace(/\r\n?/g, '\n');
+            const cls = (tr.className + ' ' + (codeEl.className || '')).toLowerCase();
+
+            let kind = 'context';
+            if (cls.includes('addition') || cls.includes('insert') || marker === '+') {
+                kind = 'add';
+            } else if (cls.includes('deletion') || cls.includes('delete') || marker === '-') {
+                kind = 'del';
+            } else if (/^@@/.test(codeText.trim()) || cls.includes('hunk') || cls.includes('expand')) {
+                kind = 'hunk';
+            }
+            return { kind, marker, text: codeText };
+        });
+    } else {
+        // 2. Fallback for non-table / line-div diff pastes.
+        const raw = (root.innerText || '').replace(/\r\n?/g, '\n').split('\n');
+        const looksLikeDiff = raw.some(l => /^(@@|\+|\-)/.test(l));
+        if (!looksLikeDiff) return 0;
+
+        lines = raw.map(text => {
+            if (/^@@/.test(text)) return { kind: 'hunk', marker: '', text };
+            if (/^\+(?!\+\+)/.test(text)) return { kind: 'add', marker: '+', text };
+            if (/^\-(?!\-\-)/.test(text)) return { kind: 'del', marker: '-', text };
+            return { kind: 'context', marker: '', text };
+        });
+    }
+
+    if (!lines.length) return 0;
+
+    save();
+    const wrapper = document.createElement('div');
+    wrapper.className = 'spectral-healed-diff';
+    wrapper.style.cssText = 'font-family:Consolas,"Courier New",monospace;white-space:pre-wrap;';
+
+    for (const line of lines) {
+        const div = document.createElement('div');
+        if (line.kind === 'add') {
+            div.className = 'diffnotes-inserted';
+        } else if (line.kind === 'del') {
+            div.className = 'diffnotes-deleted';
+        } else if (line.kind === 'hunk') {
+            div.className = 'diffnotes-separator';
+        }
+        div.textContent = line.text;
+        wrapper.appendChild(div);
+    }
+
+    root.replaceChildren(wrapper);
+    setStatus(`Healed ${lines.length} diff line(s).`);
+    return lines.length;
+}
+
+
 async function openImageAnnotationEditor(imgEl) {
     if (!imgEl) {
         setStatus('No image found near the cursor.');
@@ -7234,61 +7526,32 @@ function handleBraceKey(event) {
   if (!selection.rangeCount) return;
 
   const range = selection.getRangeAt(0);
-  const node = range.startContainer;
-  const offset = range.startOffset;
-
-  if (!editor.contains(node) || node.nodeType !== Node.TEXT_NODE) return;
-
-  const lineStartOffset = node.textContent.lastIndexOf('\n', offset - 1) + 1;
-  const lineEndOffset = node.textContent.indexOf('\n', offset);
-  const lineEnd = lineEndOffset === -1 ? node.textContent.length : lineEndOffset;
-
-  const lineText = node.textContent.slice(lineStartOffset, lineEnd);
+  if (!editor.contains(range.commonAncestorContainer)) return;
 
   if (event.key === '}') {
-     
-    if (/^\s+$/.test(lineText)) {
-      // Remove up to 4 leading spaces
-      let newLineText = lineText;
-      for (let i = 0; i < 4; i++) {
-        if (newLineText.startsWith(' ')) {
-          newLineText = newLineText.slice(1);
-        } else {
-          break;
-        }
-      }
-      const before = node.textContent.slice(0, lineStartOffset);
-      const after = node.textContent.slice(lineEnd);
-      const updated = before + newLineText + after;
-
-      node.textContent = updated;
-
-      // Reset cursor
-      const newOffset = before.length + newLineText.length;
-      const newRange = document.createRange();
-      newRange.setStart(node, newOffset);
-      newRange.setEnd(node, newOffset);
-
-      selection.removeAllRanges();
-      selection.addRange(newRange);
-
-      event.preventDefault();
+    // Let native typing insert the brace, replacing any selection or one indent.
+    if (!range.collapsed) return;
+    let node = range.startContainer;
+    let offset = range.startOffset;
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      node = node.childNodes[offset - 1];
+      offset = node?.textContent.length;
     }
-  } else if (event.key === '{') {
-      
-    event.preventDefault();
-
-    // Insert "{}" and move cursor between
-    const before = node.textContent.slice(0, offset);
-    const after = node.textContent.slice(offset);
-    node.textContent = before + '{}' + after;
-
-    const newRange = document.createRange();
-    newRange.setStart(node, offset + 1);
-    newRange.setEnd(node, offset + 1);
-    selection.removeAllRanges();
-    selection.addRange(newRange);
+    if (node?.nodeType !== Node.TEXT_NODE) return;
+    const before = node.data.slice(0, offset);
+    const indent = before.slice(before.lastIndexOf('\n') + 1);
+    if (/^[ \t]* $/.test(indent)) {
+      const count = / {1,4}$/.exec(indent)[0].length;
+      selection.setBaseAndExtent(node, offset - count, node, offset);
+    }
+    return;
   }
+
+  event.preventDefault();
+  range.deleteContents();
+  const pair = document.createTextNode('{}');
+  range.insertNode(pair);
+  selection.collapse(pair, 1);
 }
 
 
@@ -7538,6 +7801,7 @@ function commandHelpSections() {
                 ['svgtext("label")', 'Click inside an SVG to insert text at that point. Esc cancels.'],
                 ['add_svg_text()', 'Shortcut for svgtext("text").'],
                 ['delete_svg_text()', 'Click an SVG text object to delete it. Esc cancels.'],
+                ['edit_svg_text()', 'Edit selected SVG text, or Alt-click any inline SVG label to edit it.'],
                 ['svgrotate(60)', 'Rotate all inline SVGs counterclockwise by 60 degrees and expand their viewBoxes to fit.'],
                 ['svgscale(1.2)', 'Scale all inline SVGs by 20% around their current centres and expand their viewBoxes to fit.'],
                 ['delgraphics()', 'Pick two SVG corners and delete SVG elements overlapping the rectangle.'],
@@ -7550,6 +7814,7 @@ function commandHelpSections() {
             title: 'Format Conversion',
             commands: [
                 ['tolatex()', 'Convert editor HTML to LaTeX and copy it to the clipboard.'],
+                ['geminitolatex()', 'Convert pasted Gemini content to LaTeX, preserving dollar-delimited math.'],
                 ['tomd()', 'Convert editor HTML to Markdown and copy it to the clipboard.'],
                 ['mdrender()', 'Render the editor text as Markdown into HTML in-place.']
             ]
@@ -7629,6 +7894,7 @@ function cmdhelp() {
 }
 
 function closeCmdHelp() {
+    stopPopupSpeech('cmdHelpBody');
     const popup = document.getElementById('cmdHelpPopup');
     if (popup) popup.style.display = 'none';
     showTools();
@@ -7875,6 +8141,72 @@ function generateRandomId(length = 12) {
     return 'edz' + id;
 }
 
+function wrapSvgTextSelection(range, tag, attributes) {
+    const svgNamespace = 'http://www.w3.org/2000/svg';
+    const container = range.commonAncestorContainer;
+    const element = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+    if (!element.closest('svg') && !element.querySelector('svg')) return undefined;
+
+    const parts = [];
+    const walker = document.createTreeWalker(document.getElementById('editor'), NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+        if (node.parentElement.namespaceURI !== svgNamespace || !node.parentElement.closest('text') ||
+            !range.intersectsNode(node)) continue;
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : node.length;
+        if (start < end) parts.push({ node, start, end });
+    }
+    if (!parts.length && !element.closest('svg')) return undefined;
+
+    // Keep the SVG text and positioning attributes on their existing ancestors.
+    // Multiple fragments share a target id but only the first has the SVG id.
+    const textElement = parts[0]?.node.parentElement.closest('text');
+    if (!textElement || parts.some(part => part.node.parentElement.closest('text') !== textElement)
+        || parts.map(part => part.node.data.slice(part.start, part.end)).join('') !== range.toString()) {
+        setStatus('Select text within one SVG text label.');
+        return null;
+    }
+    if (tag === 'a' && parts.some(part => part.node.parentElement.closest('a'))) {
+        setStatus('The selected SVG text already contains a hyperlink.');
+        return null;
+    }
+
+    const wrappers = [];
+    for (const [index, part] of parts.entries()) {
+        const wrapper = document.createElementNS(svgNamespace, tag);
+        for (const [name, value] of Object.entries(attributes)) {
+            if (name !== 'id' || index === 0) wrapper.setAttribute(name, value);
+        }
+        if (tag === 'tspan') wrapper.setAttribute('data-spectral-link-target', attributes.id);
+        if (tag === 'a') {
+            wrapper.setAttribute('text-decoration', 'underline');
+            wrapper.style.cursor = 'pointer';
+        }
+        const segment = document.createRange();
+        segment.setStart(part.node, part.start);
+        segment.setEnd(part.node, part.end);
+        segment.surroundContents(wrapper);
+        wrappers.push(wrapper);
+    }
+    return wrappers;
+}
+
+function selectLinkTargetRange(range, element) {
+    const targetId = element.getAttribute('data-spectral-link-target');
+    const label = targetId && element.closest('text');
+    if (label) {
+        const parts = Array.from(label.querySelectorAll('[data-spectral-link-target]'))
+            .filter(part => part.getAttribute('data-spectral-link-target') === targetId);
+        if (parts.length) {
+            range.setStartBefore(parts[0]);
+            range.setEndAfter(parts[parts.length - 1]);
+            return;
+        }
+    }
+    range.selectNode(element);
+}
+
 function target(optionalId = null) {
     if (!savedEditorRange) {
         setStatus("No selection saved to mark as target.");
@@ -7882,7 +8214,18 @@ function target(optionalId = null) {
     }
 
     const range = savedEditorRange.cloneRange();
+    if (range.collapsed) {
+        setStatus('No selected text to mark as target.');
+        return;
+    }
     const id = optionalId || generateRandomId();
+    const svgTargets = wrapSvgTextSelection(range, 'tspan', { id });
+    if (svgTargets === null) return;
+    if (svgTargets) {
+        lastTargetId = id;
+        setStatus('Target set with id: ' + id);
+        return;
+    }
 
     const span = document.createElement('span');
     span.id = id;
@@ -7913,6 +8256,13 @@ function link(optionalId = null) {
         return;
     }
 
+    const svgLinks = wrapSvgTextSelection(range, 'a', { href: '#' + targetId, 'data-select-id': targetId });
+    if (svgLinks === null) return;
+    if (svgLinks) {
+        hydrateEditorControls(document.getElementById('editor'));
+        setStatus('Link created to target id: ' + targetId);
+        return;
+    }
     const anchor = document.createElement('a');
     anchor.href = "#" + targetId;
     anchor.textContent = range.toString();
@@ -7953,6 +8303,12 @@ function xlink(optionalUrl = null) {
         }
 
         const range = savedEditorRange.cloneRange();
+        const svgLinks = wrapSvgTextSelection(range, 'a', { href: url, target: '_blank', rel: 'noopener noreferrer' });
+        if (svgLinks === null) return;
+        if (svgLinks) {
+            setStatus('External link created to: ' + url);
+            return;
+        }
         const anchor = document.createElement('a');
         anchor.href = url;
         anchor.target = "_blank";
@@ -8833,46 +9189,11 @@ function hideFindReplaceDialog() {
 }
 
 // Text to Speech
-let speechUtterance = null;
-
 function speakSelection() {
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0) {
-        alert("Please select some text to speak.");
-        return;
-    }
-
-    const text = selection.toString().trim();
-    if (!text) {
-        alert("Selected text is empty.");
-        return;
-    }
-
-    if (speechSynthesis.speaking) {
-        speechSynthesis.cancel(); // Stop any existing speech
-    }
-
-    speechUtterance = new SpeechSynthesisUtterance(text);
-    speechSynthesis.speak(speechUtterance);
-
-    document.getElementById("stopSpeakingBtn").style.display = "block";
-
-    // Auto-hide stop button when done
-    speechUtterance.onend = () => {
-        document.getElementById("stopSpeakingBtn").style.display = "none";
-        setStatus("🗣️ Finished reading aloud.");
-    };
-
-    setStatus("🗣️ Reading selected text...");
+    speakText(selection?.toString() || '');
 }
 
-function stopSpeaking() {
-    if (speechSynthesis.speaking) {
-        speechSynthesis.cancel();
-        setStatus("⏹️ Speech stopped.");
-    }
-    document.getElementById("stopSpeakingBtn").style.display = "none";
-}
 /// Cursor
 
 // Get the text content preserving newlines
@@ -9631,6 +9952,7 @@ function insertHtmlAtIndex(indexStr, html) {
 
 
 function closeSearchResultPopup() {
+    for (let i = 1; i <= 7; i++) stopPopupSpeech('searchResults' + i + 'listing');
     [1,2,3,4,5,6,7].forEach(x => document.getElementById('searchResults'+x).style.display='none');
     showTools();
 }
@@ -9786,11 +10108,16 @@ function normalizeEditorDom(root = document.getElementById('editor'), opts = {})
     if (!root) return { removedEmptySpans: 0, unwrappedPlainSpans: 0, mergedSpans: 0 };
 
     const stats = { removedEmptySpans: 0, unwrappedPlainSpans: 0, mergedSpans: 0 };
-    const isInertPlainSpan = span =>
+    const isInlineTextSpan = span =>
         span.tagName === 'SPAN' &&
+        !span.closest('svg') &&
+        !span.querySelector('svg, img, picture, audio, video, canvas, object, embed, iframe, button, input, textarea, select, table, [contenteditable]') &&
+        getComputedStyle(span).display === 'inline';
+    const isInertPlainSpan = span =>
+        isInlineTextSpan(span) &&
         span.attributes.length === 0;
     const isMergeableSpan = span =>
-        span.tagName === 'SPAN' &&
+        isInlineTextSpan(span) &&
         !span.id &&
         !span.getAttributeNames().some(name => name.startsWith('data-') || name.startsWith('on')) &&
         span.getAttributeNames().every(name => name === 'class' || name === 'style');
@@ -11731,6 +12058,88 @@ function insertDownloadLinkAtSavedRange() {
     return out;
   }
 
+  const geminiMath = new WeakMap();
+
+  // Gemini paste can expose TeX as text spread across inline formatting nodes.
+  // Protect complete formulas before the regular converter escapes prose.
+  function protectGeminiMath(root) {
+    let textNodes = [];
+    const blockTags = new Set([
+      'article', 'aside', 'blockquote', 'br', 'dd', 'div', 'dl', 'dt', 'figcaption',
+      'figure', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr',
+      'li', 'ol', 'p', 'section', 'table', 'td', 'th', 'ul'
+    ]);
+
+    function flush() {
+      if (!textNodes.length) return;
+      const nodes = textNodes;
+      textNodes = [];
+      let length = 0;
+      const offsets = nodes.map(node => {
+        const start = length;
+        length += node.length;
+        return { node, start, end: length };
+      });
+      const text = nodes.map(node => node.data).join('');
+      const matches = [];
+      let opening = null;
+
+      for (const token of text.matchAll(/(\\*)(\$+)/g)) {
+        const [, backslashes, dollars] = token;
+        if (backslashes.length % 2 || dollars.length > 2) continue;
+        const start = token.index + backslashes.length;
+        const end = start + dollars.length;
+        const display = dollars.length === 2;
+        if (opening?.display && !display) continue;
+
+        const canClose = display || (/\S/.test(text[start - 1] || '') && !/[0-9]/.test(text[end] || ''));
+        if (opening && opening.display === display && canClose) {
+          const tex = text.slice(opening.end, start).trim();
+          if (tex && (display || !/[\r\n]/.test(tex))) {
+            matches.push({ start: opening.start, end, tex, display });
+            opening = null;
+            continue;
+          }
+        }
+        opening = display || /\S/.test(text[end] || '') ? { start, end, display } : null;
+      }
+
+      const ranges = matches.map(match => {
+        const first = offsets.find(entry => match.start < entry.end);
+        const last = offsets.find(entry => match.end <= entry.end);
+        const range = document.createRange();
+        range.setStart(first.node, match.start - first.start);
+        range.setEnd(last.node, match.end - last.start);
+        return { range, ...match };
+      });
+      for (const { range, tex, display } of ranges.reverse()) {
+        const marker = document.createElement('span');
+        geminiMath.set(marker, { tex, display });
+        range.deleteContents();
+        range.insertNode(marker);
+      }
+    }
+
+    function walk(node) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.length) textNodes.push(node);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node.matches('math, mjx-container, .katex, pre, code, script, style, svg, textarea')) {
+        flush();
+        return;
+      }
+      const boundary = blockTags.has(node.localName);
+      if (boundary) flush();
+      Array.from(node.childNodes).forEach(walk);
+      if (boundary) flush();
+    }
+
+    walk(root);
+    flush();
+  }
+
   // Generic DOM -> LaTeX
   function nodeToLatex(node) {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -11742,6 +12151,10 @@ function insertDownloadLinkAtSavedRange() {
     const tag = el.tagName.toLowerCase();
 
     // Math cases
+    const gemini = geminiMath.get(el);
+    if (gemini) {
+      return gemini.display ? `\\[\n${gemini.tex}\n\\]` : `$${gemini.tex}$`;
+    }
     if (tag === 'math') {
       const tex = extractTexFromMath(el);
       if (tex != null) {
@@ -11862,6 +12275,21 @@ function insertDownloadLinkAtSavedRange() {
     const root = document.getElementById('editor');
     if (!root) throw new Error("No element with id='editor' found.");
     return cleanLatexOutsideVerbatim(childrenToLatex(root));
+  };
+
+  window.exportGeminiToLatex = function exportGeminiToLatex() {
+    const root = document.getElementById('editor');
+    if (!root) throw new Error("No element with id='editor' found.");
+    const copy = root.cloneNode(true);
+    protectGeminiMath(copy);
+    return cleanLatexOutsideVerbatim(childrenToLatex(copy));
+  };
+
+  window.geminitolatex = async function geminitolatex() {
+    const tex = exportGeminiToLatex();
+    await navigator.clipboard.writeText(tex);
+    alert(`Gemini LaTeX copied to clipboard (${tex.length} chars).`);
+    return tex;
   };
 
   // Public convenience: copy directly to system clipboard
@@ -12922,6 +13350,65 @@ function add_svg_text() {
 
 function svgtext(textValue = 'text') {
   _insertSpectralSvgTextOnClick(textValue);
+}
+
+function edit_svg_text(target = window.getSelection()?.anchorNode) {
+    const editor = document.getElementById('editor');
+    const element = typeof target === 'string' ? document.getElementById(target)
+        : target?.nodeType === Node.ELEMENT_NODE ? target : target?.parentElement;
+    const label = element?.closest('text');
+    if (!label || label.namespaceURI !== 'http://www.w3.org/2000/svg' || !editor.contains(label)) {
+        setStatus('Alt-click an inline SVG text label to edit it.');
+        return false;
+    }
+
+    const nodes = [];
+    const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.data.trim() && node.parentElement.closest('text') === label &&
+            !node.parentElement.closest('title, desc, style, script, metadata')) nodes.push(node);
+    }
+    if (!nodes.length) return false;
+    const originals = nodes.map(node => node.data);
+    const fields = originals.map((value, index) => ({
+        name: 'svg-text-' + index,
+        label: originals.length === 1 ? 'Text' : 'Text segment ' + (index + 1),
+        value,
+        multiline: /[\r\n]/.test(value)
+    }));
+    showInputDialog('Edit SVG text', fields, (...values) => {
+        if (!editor.contains(label) || nodes.some((node, index) => !label.contains(node) || node.data !== originals[index])) {
+            setStatus('SVG text changed while the dialog was open. Please reopen it.');
+            return;
+        }
+        if (values.every((value, index) => value === originals[index])) return;
+        save();
+        nodes.forEach((node, index) => { node.data = values[index]; });
+        // Imported highlights can have separate SVG background rectangles.
+        for (const span of label.querySelectorAll('[data-spectral-svg-hl-rect-id]')) {
+            const id = span.getAttribute('data-spectral-svg-hl-rect-id');
+            const rect = label.ownerSVGElement.querySelector('rect[data-spectral-svg-hl-rect-id="' + CSS.escape(id) + '"]');
+            if (!rect) continue;
+            try {
+                const box = span.getBBox();
+                rect.setAttribute('x', String(box.x - 1.5));
+                rect.setAttribute('y', String(box.y - 1));
+                rect.setAttribute('width', String(box.width + 3));
+                rect.setAttribute('height', String(box.height + 2));
+            } catch (_) { /* A hidden label may not have a bounding box. */ }
+        }
+        setStatus('SVG text edited.');
+    });
+    return true;
+}
+
+function handleSvgTextEditClick(event) {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.button !== 0 || !event.target.closest('text')) return;
+    if (edit_svg_text(event.target)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
 }
 
 function delete_svg_text() {
@@ -14103,6 +14590,7 @@ text = text.replace(/§§CODESPAN\d+§§/g, '<code></code>');
      background:var(--spectral-background); padding:20px; border:1px solid #ccc; box-shadow: 0 4px 8px rgba(0,0,0,0.2); z-index:9999;">
   <h4 id="popupTextAreaHeading">Text Input:</h4>
   <textarea id="popupTextarea" rows="12" cols="80" style="width:100%;"></textarea><br><br>
+  <button type="button" id="popupTextarea-read-aloud" title="Read the popup text aloud; click again to stop" aria-pressed="false" onclick="togglePopupSpeech('popupTextarea')">Read aloud</button>
   <button id="popupTextOkButton" onclick="submitTextPopup()">OK</button>
   <button id="popupTextCloseButton" onclick="closeTextPopup()">Cancel</button>
 </div>
