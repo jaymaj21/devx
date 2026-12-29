@@ -1,8 +1,11 @@
 set all_commands "";
 set spectral_script [info script];
+set spectral_module_dir [file dirname [file normalize [info script]]];
 set spectral_clipboard_jar [file join [file dirname [file normalize [info script]]] SpectralMultimediaHelper target SpectralMultimediaHelper.jar]
 # Command server is opt-in; its scripts execute in the main editor interpreter.
 source [file join [file dirname [file normalize [info script]]] spectral_cmd_server.tcl]
+# Ordinary local save protection: exact opened source and companion bytes.
+source [file join [file dirname [file normalize [info script]]] spectral_tk_source_guard.tcl]
 catch {package require Tkhtml};
 
 if {[catch {package require Tk} tk_err]} {
@@ -591,6 +594,7 @@ proc exit {} {
    confirmAndExit
 }
 proc really_exit {} {
+    if {[llength [info commands ::spectral_tk_control::discard]]} {catch {::spectral_tk_control::discard}};
     jaao;
 }
 proc confirmAndExit {} {
@@ -608,9 +612,9 @@ proc confirmAndExit {} {
 
     set result [tk_messageBox -title "Confirm exit" -message $msg -icon question -type yesno];
     if {$result == yes} {
-        if { [catch doSaveWhileExiting exception_msg ]  } {
-          tk_messageBox -message $exception_msg;
-          jaao;
+        if {[catch doSaveWhileExiting exception_msg]} {
+          # A save failure must not close the only recoverable draft.
+          tk_messageBox -message $exception_msg -icon warning;
       }
     }
       
@@ -626,6 +630,8 @@ proc confirmAndExit {} {
         global new_recentfiles;
         global recentfonts;
         global new_recentfonts;
+        if {![checkForSave]} {return 0;}
+        if {[llength [info commands ::spectral_tk_control::discard]]} {catch {::spectral_tk_control::discard}};
      
         registry set $regroot search1   [.searchFrame.search1 get];
         registry set $regroot search2   [.searchFrame.search2 get];
@@ -645,10 +651,6 @@ proc confirmAndExit {} {
         registry set $regroot enforceLC   [.bottomFrame.enforceLC get]
         registry set $regroot enforceRC   [.bottomFrame.enforceRC get]
         registry set $regroot pwd   [pwd]
-        if {$modified} {
-            checkForSave;
-        }
-
         catch {
              global tmpdir;
              global regroot;
@@ -1497,33 +1499,20 @@ pack .bottomFrame.toppos -side right;
 pack .bottomFrame.position -side right;
 
 proc checkForSave {} {
-   global modified;
-   global current_file;
-   global suppress_modified_events;
-   global suppress_clean_modified_events;
-
+   global modified current_file suppress_modified_events suppress_clean_modified_events saving;
+   if {$saving} {return 0;}
    if {$suppress_modified_events == 0 && !$suppress_clean_modified_events} {
-       catch {
-           if {[.t edit modified]} {
-               set modified 1;
-           }
-       }
+       catch {if {[.t edit modified]} {set modified 1;}}
    }
-
-   if {$modified} {
-       focus .
-       set msg "Save Modifications?"
-       if {$current_file != ""} {
-           append msg "\nFile:" $current_file;
-       }
-       set result [tk_messageBox -title "Save Modifications?" -message $msg -icon question -type yesno];
-       if {$result == yes} { 
-         saveFile .t 
-         markTextClean .t;
-       }
-   } 
+   if {!$modified} {return 1;}
+   focus .
+   set msg "Save Modifications?"
+   if {$current_file ne ""} {append msg "\nFile: " $current_file;}
+   set result [tk_messageBox -title "Save Modifications?" -message $msg -icon question -type yesnocancel]
+   if {$result eq "yes"} {return [saveFile .t];}
+   if {$result eq "no"} {return 1;}
+   return 0;
 }
-
 
 set menu [menu .menu]
 . configure -menu $menu    
@@ -1554,6 +1543,8 @@ $menu.edit add command -label "Select All (Ctrl+a)" -command ".t tag add sel 1.0
 $menu.edit add command -label "Copy (Ctrl+c)" -command "copySelection .t"
 $menu.edit add command -label "Copy Plain Text (Ctrl+Alt+c)" -command "copyPlainTextSelection .t"
 $menu.edit add command -label "Cut (Ctrl+x)" -command "copySelection .t cut"
+$menu.edit add command -label "Recover last cut to clipboard" -command spectralCopyLastCutRecovery
+$menu.edit add command -label "Recover last direct deletion to clipboard" -command spectralCopyLastDirectDeleteRecovery
 $menu.edit add command -label "Paste (Ctrl+v)" -command "multi_paste;"
 $menu.edit add command -label "Trim" -command "trimSelection"
 $menu.edit add command -label "Trim Left" -command "trimSelectionLeft"
@@ -1562,6 +1553,8 @@ $menu.edit add command -label "Format As Table" -command "formatAsTable .t"
 $menu.edit add command -label "Copy To Html Clipboard" -command "copyToHtmlClipboard .t"
 $menu.edit add command -label "Copy To Spectral" -command "copyToSpectral"
 $menu.edit add command -label "Paste From Spectral" -command "pasteFromSpectral"
+$menu.edit add command -label "Recover last paste input" -command "spectralCopyLastPasteRecovery"
+$menu.edit add command -label "Recover last ordinary paste input" -command "spectralCopyLastOrdinaryPasteRecovery"
 $menu.edit add command -label "Clear Selected Highlighting" -command "clearHighlights 1"
 $menu.edit add command -label "Clear All Highlighting" -command "clearHighlights 0"
 $menu.edit add command -label "Undo (Ctrl+z)" -command ".t edit undo; incr sepdepth -1;"
@@ -1712,6 +1705,47 @@ $menu.recipes add command -label "Run general tests" -command "run_test_suite ge
 $menu.recipes add command -label "Abort test run" -command abort_tests;
 $menu.recipes add command -label "Set current test result as golden" -command rebaseline_tests;
 
+
+# Experimental native Tk SIP is OFF by default. Environment opt-in
+# makes these local menus visible; a separate modal is still required
+# for every token/listener. No startup listener or legacy fallback.
+proc spectralTkSipAction {action} {
+    global spectral_module_dir;
+    if {$action eq "start"} {
+        if {![info exists ::env(SPECTRAL_EXPERIMENTAL_TK_SIP)] || $::env(SPECTRAL_EXPERIMENTAL_TK_SIP) ne "1"} {
+            tk_messageBox -title "Experimental SIP" -message "Native Tk SIP is disabled. Use a disposable workspace and explicitly opt in first." -icon warning;
+            return;
+        }
+        if {![llength [info commands ::spectral_tk_control::start]]} {
+            if {[catch {source [file join $spectral_module_dir spectral_sip_tk_local_control.tcl]}]} {
+                tk_messageBox -title "Experimental SIP" -message "Unable to load the structured note candidate. No listener started." -icon warning;
+                return;
+            }
+        }
+        set result [::spectral_tk_control::start];
+    } elseif {$action eq "stop"} {
+        if {[llength [info commands ::spectral_tk_control::stop]]} {set result [::spectral_tk_control::stop]} else {set result [dict create status stopped];}
+    } elseif {$action eq "undo"} {
+        if {[llength [info commands ::spectral_tk_control::undo]]} {set result [::spectral_tk_control::undo]} else {set result [dict create status none];}
+    } else {return;}
+    switch -- [dict get $result status] {
+        active {set message "Experimental note-only SIP listening on 127.0.0.1:[dict get $result port]. Use the local session token copied to your clipboard. No remote Save or source edits. Stop SIP when finished."}
+        already-active {set message "Experimental note-only SIP already listening on 127.0.0.1:[dict get $result port]. No new token was copied. Stop and start again if you need a fresh credential."}
+        cancelled {return;}
+        stopped {set message "SIP transport stopped; no remote access. Latest verified local note undo may remain available in this document."}
+        undone {set message "Undid [dict get $result undone] inserted notes. Their committed sidecar files were retained for recovery."}
+        none {set message "No latest SIP note batch to undo."}
+        stale {set message "The saved document or rich revision changed. SIP undo refused; no changes made."}
+        default {set message [expr {[dict exists $result message] ? [dict get $result message] : "Safe SIP action unavailable."}];}
+    }
+    tk_messageBox -title "Experimental SIP" -message $message;
+}
+if {[info exists ::env(SPECTRAL_EXPERIMENTAL_TK_SIP)] && $::env(SPECTRAL_EXPERIMENTAL_TK_SIP) eq "1"} {
+    $menu add cascade -label "SIP (experimental)" -menu [menu $menu.sip -tearoff 0];
+    $menu.sip add command -label "Start authenticated note-only session" -command [list spectralTkSipAction start];
+    $menu.sip add command -label "Stop note session" -command [list spectralTkSipAction stop];
+    $menu.sip add command -label "Undo latest SIP note batch (local)" -command [list spectralTkSipAction undo];
+}
 
 $menu add cascade -label "Recent Files" -menu [menu $menu.recent -tearoff 0]; 
 $menu.recent add command -label "Send List to Editor" -command sendRecentFileListToEditor;
@@ -3040,6 +3074,17 @@ proc popup_search_next {txtwidget} {
 }
 
 
+# The dialog callback and widget are fixed local application commands;
+# clientdata is either absent or ONE literal value (all current callers
+# use a filename, image name, search ID or empty value).
+proc spectral_submit_text_input {w inputfn clientdata} {
+    if {$clientdata eq ""} {
+        set result [{*}[list $inputfn $w]];
+    } else {
+        set result [{*}[list $inputfn $w $clientdata]];
+    }
+    if {$result != 0} {destroy $w;}
+}
 proc show_text_input {base data title inputfn width height other_checkboxes clientdata}  {
    
     global default_font;
@@ -3061,8 +3106,8 @@ proc show_text_input {base data title inputfn width height other_checkboxes clie
     enable_text_undo $txtwidget;
     add_popup_text_search_controls $w $txtwidget;
 
-    button $w.ok -text OK -command "if \{\[$inputfn $w $clientdata\] != 0\} \{destroy $w;\}" -font $default_font
-    button $w.cancel -text Cancel -command "destroy $w" -font $default_font
+    button $w.ok -text OK -command [list spectral_submit_text_input $w $inputfn $clientdata] -font $default_font
+    button $w.cancel -text Cancel -command [list destroy $w] -font $default_font
 
     foreach {ocbname ocbtext} $other_checkboxes {
         checkbutton $w.${ocbname} -text $ocbtext -variable [randString] -font $default_font;
@@ -3360,24 +3405,40 @@ proc startNote {id} {
     setDefaultHighlight $id;
 }
 
+proc stxt:verifyArchiveDraft {w intended} {
+    if {[text:save $w 1.0 [$w index end-1c]] ne $intended} {
+        error "The editor changed while preparing the STXT archive. Save again."
+    }
+}
 proc saveToFile {w} {
-     set types {
-        {{Spectral Text Files} {.stxt}}
-     }
-
-    set fname [tk_getSaveFile -filetypes $types];
-    if {$fname == ""} {
-        return;
+    global current_file
+    set types {{{Spectral Text Files} {.stxt}}}
+    set fname [tk_getSaveFile -filetypes $types]
+    if {$fname eq ""} {return 0}
+    if {![regexp -nocase {\.stxt$} $fname]} {append fname ".stxt"}
+    if {[catch {
+        # Persistence excludes the native Text sentinel. Unlike HTML
+        # export, it must be a portable plain-text/style/mark stream.
+        set expected [::spectral_tk_source_guard::rawSnapshot $fname 1 $::spectral_tk_source_guard::MAX_BYTES]
+        set path [dict get $expected path]
+        set cont [text:save $w 1.0 [$w index end-1c]]
+        stxt:prepare $cont
+        if {[info exists current_file] && $current_file ne ""} {
+            if {$path eq [file normalize $current_file]} {error "Choose a separate STXT archive, not the current compiler source."}
+            if {[dict get $expected exists] && [file exists $current_file]} {
+                set source [::spectral_tk_source_guard::rawSnapshot $current_file 0 $::spectral_tk_source_guard::MAX_BYTES]
+                if {[lrange [dict get $expected identity] 0 1] eq [lrange [dict get $source identity] 0 1]} {
+                    error "The archive aliases the current compiler source. Choose a separate file."
+                }
+            }
+        }
+        set bytes [::spectral_tk_source_guard::encode $cont]
+        ::spectral_tk_source_guard::replaceRaw $expected $bytes $::spectral_tk_source_guard::MAX_BYTES [list stxt:verifyArchiveDraft $w $cont]
+    } msg]} {
+        tk_messageBox -title "STXT archive not saved" -icon warning -message $msg
+        return 0
     }
-    if {![regexp -nocase "\\.stxt" $fname]} {
-        append fname ".stxt";
-    }
-
-    set cont [text:save $w];
-    set fp [open $fname w];
-    fconfigure $fp -encoding utf-8
-    puts $fp $cont;
-    close $fp;
+    return 1
 }
 proc read_file_contents {fname}  {
     set fp [open $fname rb];
@@ -3429,13 +3490,15 @@ proc saveToHltFile {w args} {
 }
 
 proc saveToTextFile {w fname} {
-  set cont [$w get 0.0 end];
+  # Tk Text contributes a mandatory terminal newline at end. Exclude
+  # only that sentinel; retain any actual source newline and whitespace.
+  set cont [$w get 1.0 end-1c];
   if {[file exists $fname]} {
     set fpr [open $fname r];
     fconfigure $fpr -encoding utf-8
     set oldcont [read $fpr];
     close $fpr;
-    if {$cont != $oldcont} {
+    if {$cont ne $oldcont} {
       set fp [open $fname w];
       fconfigure $fp -encoding utf-8
       puts -nonewline $fp $cont;
@@ -3483,66 +3546,52 @@ proc full_path_name {filename} {
  }
 
 proc openFile {w args} {
-   
-   global current_file;
-   global cmd_to_editor;
-   set types {
-       {{All Files}      {.*}       }
-    }
-    set fname "";
-    if {[llength $args]} {
-        set fname [lindex $args 0];
-    } else {
-       set fname [tk_getOpenFile -filetypes $types];
-    }
-
-
-    if {$fname == ""} {
-        return;
-    }
-
+    global current_file cmd_to_editor title_prefix recentfiles new_recentfiles menu file_lastmod;
+    set types {{{All Files} {.*}}};
+    if {[llength $args]} {set fname [lindex $args 0]} else {set fname [tk_getOpenFile -filetypes $types]}
+    if {$fname eq ""} {return 0;}
     set cmd_to_editor 0;
-    
-    ## We are already loading a file so pass 0 to edit:close
-    edit:close 0;
+    # Cancellation or failed save leaves the current rich draft open.
+    if {![edit:close 0]} {return 0;}
     set current_file $fname;
-    set msg "";
-    if {[ catch {
-           if {[file exists "$fname.hlt"]} {
-              loadFromHltFile $w "$fname.hlt";
-              mergeWithFile $fname;
-           } else {
-              loadFromTextFile $w $fname;
-           }
-       } msg ]} {
-           tk_messageBox -message $msg; 
-    }
-    
-    set fname [full_path_name $fname];
-
-    global title_prefix;
+    set proof {};
+    set proofOk [expr {![catch {set proof [::spectral_tk_source_guard::openSnapshot $fname]} proofError]}];
+    set loadOk [expr {![catch {
+        if {[file exists "$fname.hlt"]} {
+            if {![loadFromHltFile $w "$fname.hlt" source-pair]} {error "Rich layer load did not complete.";}
+            # Avoid an unnecessary legacy diff if the restored HLT
+            # already has exactly the opened logical source.
+            if {!$proofOk || [::spectral_tk_source_guard::widgetText $w] ne [dict get $proof source logical]} {
+                mergeWithFile $fname;
+            }
+        } else {loadFromTextFile $w $fname;}
+    } msg]}];
+    if {!$loadOk} {tk_messageBox -message $msg -icon warning;}
+    set fname [file normalize $fname];
+    set current_file $fname;
     wm title . "$title_prefix-$fname";
-
-    set current_file $fname;
-    
-    
-    global recentfiles;
-    global new_recentfiles;
-    global menu;
     if {([lsearch $recentfiles $fname] == -1) && ([lsearch $new_recentfiles $fname] == -1)} {
-        set new_recentfiles [linsert   $new_recentfiles 0 $fname];
+        set new_recentfiles [linsert $new_recentfiles 0 $fname];
         $menu.recent add separator;
-        $menu.recent add command -label $fname -command "openFile .t  \"$fname\"";
-  
+        $menu.recent add command -label $fname -command [list openFile .t $fname];
     }
-
-    global file_lastmod;
-    set file_lastmod [file mtime $current_file];
-
-
-    loadOverview;
-    ctext::linemapUpdate $w;
-    markTextClean .t;
+    if {[catch {set file_lastmod [file mtime $current_file]}]} {set file_lastmod "";}
+    # Overview/load code may process events; bind only after a final
+    # comparison with the original exact source+companion snapshot.
+    if {[catch {loadOverview;ctext::linemapUpdate $w;} overviewError]} {
+        set loadOk 0;
+    }
+    if {$loadOk && $proofOk && ![catch {::spectral_tk_source_guard::bindOpened $w [dict get $proof source] [dict get $proof companion]} guardError]} {
+        markTextClean $w;
+        return 1;
+    }
+    if {!$proofOk} {set guardError $proofError;}
+    if {!$loadOk} {set guardError "Source or rich layer did not load completely.";}
+    ::spectral_tk_source_guard::invalidate $current_file $guardError;
+    markTextModified $w;
+    after idle [list markTextModified $w];
+    tk_messageBox -title "Source save protection" -icon warning -message "$guardError\nOrdinary Save is disabled until a verified reopen. The draft is still available; use Save As to a different source file if needed.";
+    return 1;
 }
 
 proc loadOverview {} {
@@ -3561,74 +3610,89 @@ proc loadOverview {} {
     
 }
 proc saveFile {w} {
-     global current_file;
-     global saving;
-     set saving 1;
-     global cmd_to_editor;
-     
-     if {$current_file == ""} {
-       saveFileAs $w;
-       return;
-     }
-
-     set cmd_to_editor 0;
-     saveAll $w $current_file;
-    
-    markTextClean $w;
-    
-    global file_lastmod;
-    set file_lastmod [file mtime $current_file];
-    set saving 0;
+    global current_file saving cmd_to_editor file_lastmod;
+    if {$saving} {return 0;}
+    if {$current_file eq ""} {return [saveFileAs $w];}
+    set saving 1;
+    try {
+        set cmd_to_editor 0;
+        if {[catch {saveAll $w $current_file} msg]} {
+            markTextModified $w;
+            tk_messageBox -title "Save not completed" -icon warning -message $msg;
+            return 0;
+        }
+        markTextClean $w;
+        set file_lastmod [file mtime $current_file];
+        return 1;
+    } finally {set saving 0;}
 }
 proc saveFileAs {w} {
-    global current_file;
-    global saving;
+    global current_file saving cmd_to_editor file_lastmod title_prefix recentfiles new_recentfiles menu;
+    if {$saving} {return 0;}
     set saving 1;
-     global cmd_to_editor;
-     set cmd_to_editor 0;
-    
-    set types {
-        {{All Files} {.*}}
-    }
-
-    set fname [tk_getSaveFile -filetypes $types];
-    if {$fname == ""} {
-        return;
-    }
-
-    markTextClean $w;
-
-    set current_file $fname;
-    global title_prefix;
-
-    
-    wm title . "$title_prefix-$fname";
-    saveAll $w $fname;
-
-    global file_lastmod;
-    set file_lastmod [file mtime $current_file];
-    
-    global recentfiles;
-    global new_recentfiles;
-    global menu;
-    if {([lsearch $recentfiles $fname] == -1) && ([lsearch $new_recentfiles $fname] == -1)} {
-        set new_recentfiles [linsert   $new_recentfiles 0 $fname];
-        $menu.recent add separator;
-        $menu.recent add command -label $fname -command "openFile .t  \"$fname\"";
-  
-    }
-
-
-    set saving 0;
-
+    try {
+        set cmd_to_editor 0;
+        set types {{{All Files} {.*}}};
+        set fname [tk_getSaveFile -filetypes $types];
+        if {$fname eq ""} {return 0;}
+        set fname [file normalize $fname];
+        # Disclose a separate existing HLT before replacing it.
+        if {$fname ne [::spectral_tk_source_guard::boundPath] && [file exists "$fname.hlt"]} {
+            if {[tk_messageBox -title "Existing rich companion" -message "Save As also replaces this existing rich companion:\n$fname.hlt\nContinue?" -icon warning -type yesno] ne "yes"} {return 0;}
+        }
+        set failed [catch {saveAll $w $fname save-as} msg opts];
+        if {$failed && [dict get $opts -errorcode] eq {SPECTRAL MIXED_EOL_AMBIGUOUS} && $fname ne [::spectral_tk_source_guard::boundPath]} {
+            if {[tk_messageBox -title "Mixed line endings" -message "$msg\nSave the new copy with LF line endings instead? The opened original will not be written." -icon warning -type yesno] eq "yes"} {
+                set failed [catch {saveAll $w $fname save-as 1} msg opts];
+            } else {return 0;}
+        }
+        if {$failed} {
+            # Source may have committed while HLT failed. Keep dirty and
+            # point at the verified new source only if that commit proved.
+            if {[::spectral_tk_source_guard::boundPath] eq $fname} {
+                set current_file $fname;
+                wm title . "$title_prefix-$fname";
+                catch {set file_lastmod [file mtime $fname];}
+            }
+            markTextModified $w;
+            tk_messageBox -title "Save As not completed" -icon warning -message $msg;
+            return 0;
+        }
+        set current_file $fname;
+        wm title . "$title_prefix-$fname";
+        set file_lastmod [file mtime $fname];
+        markTextClean $w;
+        if {([lsearch $recentfiles $fname] == -1) && ([lsearch $new_recentfiles $fname] == -1)} {
+            set new_recentfiles [linsert $new_recentfiles 0 $fname];
+            $menu.recent add separator;
+            $menu.recent add command -label $fname -command [list openFile .t $fname];
+        }
+        return 1;
+    } finally {set saving 0;}
 }
-
-proc saveAll {w fname} {
-     saveToTextFile $w $fname;
-     saveToHltFile $w "$fname.hlt";
- 
+proc saveAll {w fname {mode bound} {normalize 0}} {
+    global current_file;
+    # Both exact original files preflighted before any source write.
+    if {$mode eq "bound"} {
+        set status [::spectral_tk_source_guard::saveBound $w $fname];
+    } elseif {$mode eq "save-as"} {
+        set status [::spectral_tk_source_guard::saveAs $w $fname $normalize];
+        # hlt:save relativizes existing media/note paths against the
+        # selected new source folder. Set it only AFTER source commit,
+        # preserving the legacy relative-path contract on partial
+        # HLT failure as well as full Save As.
+        set current_file [::spectral_tk_source_guard::boundPath];
+    } else {error "Unsupported local save mode.";}
+    # Existing trusted hlt:save serialization; new guarded companion
+    # byte replacement with rechecks after the source commit.
+    if {[catch {
+        set content [hlt:save $w savingToFile];
+        ::spectral_tk_source_guard::saveCompanion $w $fname $content;
+    } msg opts]} {
+        return -code error -errorcode {SPECTRAL RICH_SAVE_INCOMPLETE} "Source $status; rich companion save not confirmed. Keep the editor open and retry or Save As. $msg";
+    }
     markTextClean $w;
-    
+    return 1;
 }
 
 proc loadFromTextFile {w fname} {
@@ -3925,88 +3989,71 @@ proc copyToHtmlClipboard {w} {
 }
 
 proc loadFromFile {w} {
-    global rotate;
-    global last_search;
-
-    set types {
-    {{Spectral Text Files}      {.stxt}       }
-     }
-
-    set fname [tk_getOpenFile -filetypes $types];
-    if {$fname == ""} {
-        return;
+    global rotate last_search
+    set types {{{Spectral Text Files} {.stxt}}}
+    set fname [tk_getOpenFile -filetypes $types]
+    if {$fname eq ""} {return 0}
+    if {[catch {
+        # Parse exact archived data, not a newline-normalized script.
+        set proof [::spectral_tk_source_guard::snapshot $fname]
+        set ok [text:restore $w [dict get $proof raw]]
+    } msg]} {
+        tk_messageBox -title "STXT archive not loaded" -icon warning -message $msg
+        return 0
     }
-    set fp [open $fname r];
-    fconfigure $fp -encoding utf-8
-    set cont [read $fp];
-    close $fp;
-    beginProgrammaticTextChange;
-    set err [catch {
-        text:restore $w $cont
-    } msg];
-    endProgrammaticTextChange $w 1;
-    if {$err} {
-        error $msg;
+    if {$ok && ($w eq ".t" || $w eq ".t.t")} {
+        array unset last_search
+        array unset rotate
     }
-    
-    array unset last_search;
-    array unset rotate;
-
+    return $ok
 }
 
 proc loadFromHltFile {w args} {
-    global rotate;
-    global cmd_to_editor;
-    global last_search;
-    global current_file;
-    
-    
-    set fname "";
-    if {[llength $args]} {
-        set fname [lindex $args 0];
-    } else {
-       set types {
-          {{Highlighted Text Files}      {.hlt}       }
-       }
-       set fname [tk_getOpenFile -filetypes $types];
+    global rotate cmd_to_editor last_search current_file title_prefix file_lastmod;
+    if {[llength $args]} {set fname [lindex $args 0]} else {
+        set types {{{Highlighted Text Files} {.hlt}}};
+        set fname [tk_getOpenFile -filetypes $types];
     }
-    if {$fname == ""} {
-        return;
+    if {$fname eq ""} {return 0;}
+    set mainWidget [expr {$w eq ".t" || $w eq ".t.t"}];
+    # Direct standalone HLT load follows the same save/cancel guard.
+    # The ordinary source-pair open has already checked it.
+    if {$mainWidget && [lindex $args 1] ne "source-pair" && ![checkForSave]} {return 0;}
+    # A secondary popup must not rebind the main editor or clear its
+    # dirty state. A standalone HLT is not a verified named source.
+    if {$mainWidget} {
+        set cmd_to_editor 0;
+        set current_file $fname;
+        ::spectral_tk_source_guard::invalidate $fname {Standalone HLT is not a verified named source. Open the source pair, use Save HLT File, or Save As to a different source name.};
+        if {$title_prefix eq ""} {wm title . "Spectral Editor";} else {wm title . "$title_prefix-Spectral Editor";}
     }
-    set cmd_to_editor 0;
-    
-    set current_file $fname;
-    global title_prefix;
-    if {$title_prefix == ""} {
-        wm title . "Spectral Editor";
-    } else {
-        wm title . "$title_prefix-Spectral Editor"
-    }
-    
-    set fp [open $fname r];
-    fconfigure $fp -encoding utf-8
-    set cont [read $fp];
-    close $fp;
+    set fp [open $fname r];fconfigure $fp -encoding utf-8;
+    try {set cont [read $fp];} finally {close $fp;}
     set cont [trimMergeConflict $cont];
-    beginProgrammaticTextChange;
+    if {$mainWidget} {beginProgrammaticTextChange;}
+    # Relative popup media paths resolve against the HLT being loaded,
+    # not the main source. Scope this without rebinding current_file.
+    set hadContext [info exists ::spectral_hlt_restore_path];
+    if {$hadContext} {set previousContext $::spectral_hlt_restore_path;}
+    set ::spectral_hlt_restore_path [file normalize $fname];
     set err [catch {
         $w configure -undo 0;
-        hlt:restore $w $cont loadingFromFile;
+        if {$mainWidget} {hlt:restore $w $cont loadingFromFile strictRestore;} else {hlt:restore $w $cont loadingFromFile;}
         $w configure -undo 1;
     } msg];
-    endProgrammaticTextChange $w 1;
+    if {$hadContext} {set ::spectral_hlt_restore_path $previousContext;} else {unset ::spectral_hlt_restore_path;}
+    if {$mainWidget} {endProgrammaticTextChange $w [expr {!$err}];}
     if {$err} {
         catch {$w configure -undo 1};
+        if {$mainWidget} {markTextModified $w;after idle [list markTextModified $w];}
         error $msg;
     }
-   
-    
-    global file_lastmod;
-    set file_lastmod [file mtime $current_file];
-
-    array unset last_search;
-    array unset rotate;
-
+    if {$mainWidget} {
+        set file_lastmod [file mtime $current_file];
+        array unset last_search;
+        array unset rotate;
+    }
+    return 1;
 }
 
 set finalLine "";
@@ -4066,11 +4113,13 @@ proc filepath {} {
 
 
 proc edit:close {{load_old_text 1}} {
-    checkForSave;
+    if {![checkForSave]} {return 0;}
     edit:closeNoAsk $load_old_text;
+    return 1;
 }
 
 proc edit:closeNoAsk {{load_old_text 1}} {
+    if {[llength [info commands ::spectral_tk_control::discard]]} {catch {::spectral_tk_control::discard}};
     
     beginProgrammaticTextChange;
 
@@ -4089,6 +4138,7 @@ proc edit:closeNoAsk {{load_old_text 1}} {
     .textFrame.overview delete 1.0 end;
     global cmd_to_editor;
     set current_file "";
+    ::spectral_tk_source_guard::clear;
     set file_lastmod "";
     set cmd_to_editor 1;
     .t fastdelete 1.0 end;
@@ -4128,75 +4178,81 @@ proc edit:closeNoAsk {{load_old_text 1}} {
     return "";
 }
 
-proc text:save {w args} \
-{ 
-    set start 1.0;
-    set end end;
+# Shared live HTML-export snapshot. Legacy exec-shaped triples stay
+# compatible with the exporter's list reader; they are literal LIST
+# DATA, never executable Tcl. The window/image handle records remain
+# useful for current live HTML export, not portable STXT persistence.
+proc stxt:exportStyle {w tag seenVar outVar} {
+    upvar 1 $seenVar seen $outVar out
+    if {$tag in $seen} {return}
+    lappend seen $tag
+    lappend out exec [list {$w} tag configure {*}[hlt:tagSpecification $w $tag]] {}
+}
+proc text:save {w args} {
+    set start 1.0
+    set end end
     if {[llength $args] == 2} {
-         set start [lindex $args 0];
-         set end [lindex $args 1];
-     }
-    
-    set tags {};
-    # the resulting string
+        lassign $args start end
+    } elseif {[llength $args]} {error "Expected zero or two Text indices."}
+    set start [$w index $start]
+    set end [$w index $end]
+    set dump [$w dump -all $start $end]
     set save {}
-    # get the state of the widget
-    set dump [$w dump -mark $start $end]
-    append dump " "
-    append dump [$w dump -all $start $end]
-    # add more details
-    foreach {key value index} $dump \
-    {
-        switch $key \
-        {
-            
-            mark    \
-            {
-                # add attributes of a mark
+    set seen {}
+    set active {}
+    set starts {}
+    set used [$w tag names $start]
+    foreach {key value index} $dump {
+        if {$key eq "tagon" || $key eq "tagoff"} {
+            if {$value ni $used} {lappend used $value}
+        }
+        if {$key eq "tagon" && $index eq $start} {lappend starts $value}
+    }
+    # Native Text tag names enumerate low to high priority. Keep that
+    # order for persisted styles and the HTML CSS cascade.
+    foreach tag [$w tag names] {
+        if {$tag in $used} {stxt:exportStyle $w $tag seen save}
+    }
+    # A selection can start strictly inside a tag range. Supply a
+    # synthetic begin at its first exported character, not a script.
+    foreach tag [$w tag names $start] {
+        if {$tag in $starts || $start eq $end} continue
+        stxt:exportStyle $w $tag seen save
+        lappend active $tag
+        lappend save tagon $tag $start
+    }
+    foreach {key value index} $dump {
+        switch -- $key {
+            mark {
                 lappend save $key $value $index
-                set exec "\$w mark gravity $value [$w mark gravity $value]"
-                lappend save exec $exec {}
+                lappend save exec [list {$w} mark gravity $value [$w mark gravity $value]] {}
             }
-            tagoff  \
-            {
-                if {[lsearch $tags $value] == -1} {
-                lappend tags $value;
-                # add attributes of a tag
-                set exec "\$w tag configure $value"
-                set keys {}
-                lappend keys -background -bgstipple -borderwidth -elide -fgstipple
-                lappend keys -font -foreground -justify -lmargin1 -lmargin2 -offset
-                lappend keys -overstrike -relief -rmargin -spacing1 -spacing2
-                lappend keys -spacing3 -tabs -underline -wrap
-                foreach k $keys \
-                { 
-                    set v [$w tag cget $value $k]
-                    if {$v != ""} { append exec " $k \{$v\}" }
+            tagon {
+                stxt:exportStyle $w $value seen save
+                if {$value ni $active} {
+                    lappend active $value
+                    lappend save $key $value $index
                 }
-
-                lappend save exec $exec {}
+            }
+            tagoff {
+                set pos [lsearch -exact $active $value]
+                if {$pos>=0} {
+                    stxt:exportStyle $w $value seen save
+                    set active [lreplace $active $pos $pos]
+                    lappend save $key $value $index
+                } elseif {$index ne $start} {
+                    error "Unverified Text tag end in export snapshot."
                 }
-                lappend save $key $value $index
             }
-            window  \
-            {
-                # add attributes of a window
+            text - window - image {
                 lappend save $key $value $index
-                set exec "\$w window configure $index"
-                foreach k {-align -create -padx -pady -stretch} \
-                { 
-                    set v [$w window cget $index $k]
-                    if {$v != ""} { append exec " $k \{$v\}" }
-                }
-                lappend save exec $exec {}
+                # Never serialize embedded-window -create scripts.
+                # The live HTML exporter uses the handle and local maps.
             }
-            default \
-            {
-                lappend save $key $value $index
-            }
+            default {error "Unknown live Text dump record '$key'."}
         }
     }
-    # return the serialized widget
+    foreach tag [lreverse $active] {lappend save tagoff $tag $end}
     return $save
 }
 
@@ -4970,48 +5026,240 @@ proc strdiff++ {granularity ignore_regex {string1 {} } {string2 {} } {wnd {} } }
 }
 
 
-proc text:restore {w save} \
-{   
-    if {[catch {
-    set slave [::safe::interpCreate];
-    interp alias $slave .t {} .t
-    interp alias $slave $w {} $w
-    $slave eval [list set w $w];
-    # empty the text widget
-    .t fastdelete 1.0 end
-    # create items, restoring their attributes
-    foreach {key value index} $save \
-    {
-        switch $key \
-        {
-            exec    { 
-                regsub -all {[;\"\\\[\]]} $value {} value;
-                    if {[regexp  {(^\$w tag configure)|(^\$w mark)|(^\$w window configure)|(^\$w image)} $value ]} {
-                    $slave eval $value;
-                }
+# Legacy STXT stores triples (kind, value, concrete Text index).
+# Parse known command-shaped records as literal list arguments only.
+# No script interpreter, substitution, dynamic dispatch or aliases.
+proc stxt:index {index} {
+    if {![regexp {\A[1-9][0-9]{0,7}\.(0|[1-9][0-9]{0,7})\Z} $index]} {
+        error "Invalid STXT concrete Text index."
+    }
+    return $index
+}
+proc stxt:name {value} {
+    if {$value eq "" || [string length $value]>1024 || [string first \x00 $value]>=0} {
+        error "Invalid STXT tag or mark name."
+    }
+    return $value
+}
+proc stxt:tagName {tag} {
+    stxt:name $tag
+    if {$tag eq "link" || [string match target_* $tag] || [string match hyperref_* $tag]} {
+        error "STXT cannot reconstruct rich navigation metadata. Use a portable HLT file."
+    }
+    return $tag
+}
+proc stxt:normalizeStyle {spec} {
+    set spec [hlt:parseTagSpec $spec]
+    set tag [stxt:tagName [lindex $spec 0]]
+    set values [dict create {*}[lrange $spec 1 end]]
+    set out [list $tag]
+    foreach option [hlt:tagOptions] {
+        if {[dict exists $values $option]} {
+            set value [dict get $values $option]
+            # Tk's @bitmap syntax reads a local file. STXT archives
+            # may name ordinary built-in bitmap styles, not file paths.
+            if {$option in {-bgstipple -fgstipple} && [string match @* $value]} {
+                error "STXT file-backed stipple is not portable. Use an ordinary style or HLT."
             }
-            image   { $w image create $index -name $value }
-            text    { $w insert $index $value }
-            mark    \
-            { 
-                if {$value == "current"} { set current $index }
-                $w mark set $value $index 
-            }
-            tagon   { set tag($value) $index }
-            tagoff  { $w tag add $value $tag($value) $index }
-            window  { $w window create $index -window $value }
+            lappend out $option $value
         }
     }
-    # restore the "current" index
-    $w mark set current $current 
-    ::safe::interpDelete $slave;
-    } msg]} {
-       
-        addToStatus "$msg : malicious/corrupt content detected" ;
-        error "$msg : malicious/corrupt content detected";
-
-    };
-
+    return $out
+}
+proc stxt:parseRecords {save} {
+    if {[string length $save]>16777216 || [string first \x00 $save]>=0 ||
+        [catch {set n [llength $save]}] || $n%3 || $n>750000} {
+        error "STXT must be a bounded, complete literal triple list."
+    }
+    set texts {};set styles {};set spans {};set active {};set marks {};set gravity {}
+    foreach {key value index} $save {
+        if {$key ne "exec"} {stxt:index $index}
+        switch -- $key {
+            text {lappend texts [list $index $value]}
+            mark {
+                stxt:name $value
+                if {[dict exists $marks $value] && [dict get $marks $value] ne $index} {
+                    error "Conflicting STXT mark positions."
+                }
+                dict set marks $value $index
+            }
+            tagon {
+                stxt:tagName $value
+                if {[dict exists $active $value]} {error "Duplicate STXT tag start."}
+                dict set active $value $index
+            }
+            tagoff {
+                stxt:tagName $value
+                if {![dict exists $active $value]} {error "Unmatched STXT tag end."}
+                lappend spans [list $value [dict get $active $value] $index]
+                dict unset active $value
+            }
+            window - image {
+                error "STXT contains a nonportable live attachment handle. Use Save HLT File for rich media; the original is not modified."
+            }
+            exec {
+                if {$index ne "" || [catch {set words [llength $value]}] ||
+                    $words<3 || [lindex $value 0] ne {$w}} {
+                    error "Unsupported STXT command-shaped record."
+                }
+                set shape [lrange $value 1 2]
+                if {$shape eq {tag configure}} {
+                    set spec [stxt:normalizeStyle [lrange $value 3 end]]
+                    set tag [lindex $spec 0]
+                    if {[dict exists $styles $tag] && [dict get $styles $tag] ne $spec} {
+                        error "Conflicting STXT style definitions."
+                    }
+                    dict set styles $tag $spec
+                } elseif {$shape eq {mark gravity} && $words==5 && [lindex $value 4] in {left right}} {
+                    set name [stxt:name [lindex $value 3]]
+                    set direction [lindex $value 4]
+                    if {[dict exists $gravity $name] && [dict get $gravity $name] ne $direction} {
+                        error "Conflicting STXT mark gravity."
+                    }
+                    dict set gravity $name $direction
+                } else {
+                    error "Unsupported STXT command-shaped record; only literal tag styles and mark gravity are portable."
+                }
+            }
+            default {error "Unknown STXT record '$key'; no partial import."}
+        }
+    }
+    dict for {name direction} $gravity {
+        if {![dict exists $marks $name]} {error "STXT gravity has no corresponding mark."}
+    }
+    # Legacy native Text dumps can end with a range still active.
+    # Close at the actual reconstructed end, not an arbitrary index.
+    dict for {tag start} $active {lappend spans [list $tag $start __STXT_END__]}
+    return [dict create texts $texts styles $styles spans $spans marks $marks gravity $gravity]
+}
+proc stxt:allTags {plan} {
+    set tags [dict keys [dict get $plan styles]]
+    foreach span [dict get $plan spans] {
+        set tag [lindex $span 0]
+        if {$tag ni $tags} {lappend tags $tag}
+    }
+    # Selection is transient, not archived style or content.
+    set pos [lsearch -exact $tags sel]
+    if {$pos>=0} {set tags [lreplace $tags $pos $pos]}
+    return $tags
+}
+proc stxt:checkDestination {w plan} {
+    if {[$w cget -state] ne "normal"} {error "The STXT destination is not editable."}
+    set existing [$w tag names]
+    foreach tag [stxt:allTags $plan] {
+        if {$tag in $existing && [llength [$w tag bind $tag]]} {
+            error "An imported style collides with a live application tag binding. Use a separate editor or HLT."
+        }
+    }
+}
+proc stxt:canonicalIndex {w index} {
+    if {$index eq "__STXT_END__"} {return [$w index end-1c]}
+    if {[$w index $index] ne $index || [$w compare $index > end-1c]} {
+        error "STXT index outside reconstructed text."
+    }
+    return $index
+}
+proc stxt:applyPlan {w plan} {
+    stxt:checkDestination $w $plan
+    $w delete 1.0 end
+    foreach pair [dict get $plan texts] {
+        lassign $pair index value
+        if {[$w index end-1c] ne $index} {
+            error "STXT text records are not contiguous or have invalid indices."
+        }
+        $w insert end-1c $value
+    }
+    # Verify all endpoints before modifying existing tag definitions.
+    foreach span [dict get $plan spans] {
+        lassign $span tag first last
+        set a [stxt:canonicalIndex $w $first]
+        set z [stxt:canonicalIndex $w $last]
+        if {[$w compare $a > $z]} {error "Reversed STXT tag range."}
+    }
+    dict for {name index} [dict get $plan marks] {stxt:canonicalIndex $w $index}
+    foreach tag [$w tag names] {$w tag remove $tag 1.0 end}
+    foreach tag [stxt:allTags $plan] {
+        if {$tag in [$w tag names]} {$w tag delete $tag}
+        if {[dict exists $plan styles $tag]} {
+            hlt:configureTag $w [dict get $plan styles $tag]
+        } else {
+            $w tag configure $tag
+        }
+    }
+    foreach span [dict get $plan spans] {
+        lassign $span tag first last
+        if {$tag eq "sel"} continue
+        $w tag add $tag [stxt:canonicalIndex $w $first] [stxt:canonicalIndex $w $last]
+    }
+    dict for {name index} [dict get $plan marks] {
+        $w mark set $name [stxt:canonicalIndex $w $index]
+        if {[dict exists $plan gravity $name]} {$w mark gravity $name [dict get $plan gravity $name]}
+    }
+    set expected ""
+    foreach pair [dict get $plan texts] {append expected [lindex $pair 1]}
+    if {[$w get 1.0 end-1c] ne $expected} {error "STXT source projection did not verify."}
+    return 1
+}
+proc stxt:prepare {save} {
+    global spectral_stxt_stage_sequence
+    set plan [stxt:parseRecords $save]
+    set stage ".spectral_stxt_stage[incr spectral_stxt_stage_sequence]"
+    while {[winfo exists $stage]} {set stage ".spectral_stxt_stage[incr spectral_stxt_stage_sequence]"}
+    # Unmapped disposable native Text validates actual index semantics,
+    # font/colour/tag options and literal marks before live mutation.
+    text $stage -undo 0
+    try {stxt:applyPlan $stage $plan} finally {destroy $stage}
+    return $plan
+}
+proc text:restore {w save} {
+    # Reject unsupported/corrupt archives without touching any editor.
+    set plan [stxt:prepare $save]
+    stxt:checkDestination $w $plan
+    set main [expr {$w eq ".t" || $w eq ".t.t"}]
+    if {$main && ![checkForSave]} {return 0}
+    stxt:checkDestination $w $plan
+    # Stage a portable rollback of the previous plain/style draft too.
+    # A secondary rich target has no safe STXT rollback; refuse it
+    # rather than discarding embedded live widgets. For the main
+    # editor the existing save/discard confirmation governs replacement.
+    set haveBackup [expr {![catch {
+        set backup [stxt:prepare [text:save $w 1.0 [$w index end-1c]]]
+        stxt:checkDestination $w $backup
+    }]}]
+    if {!$main && !$haveBackup} {
+        error "Cannot safely replace this secondary rich editor with STXT. Use a separate plain editor or HLT."
+    }
+    if {$main} {
+        global current_file file_lastmod cmd_to_editor title_prefix
+        # A legacy STXT import is NOT the old named compiler file.
+        # Revoke that binding even if a live toolkit error occurs.
+        ::spectral_tk_source_guard::clear
+        set current_file ""
+        set file_lastmod ""
+        set cmd_to_editor 1
+        beginProgrammaticTextChange
+    }
+    set failed [catch {
+        if {$main} {reset_metadata}
+        stxt:applyPlan $w $plan
+    } msg opts]
+    if {$failed && $haveBackup} {
+        if {[catch {stxt:applyPlan $w $backup} rollbackError]} {
+            append msg "\nPrevious plain draft rollback could not verify: $rollbackError"
+        } else {
+            append msg "\nPrevious plain draft restored."
+        }
+    }
+    if {$main} {
+        endProgrammaticTextChange $w 0
+        markTextModified $w
+        after idle [list markTextModified $w]
+        wm title . "$title_prefix-Spectral STXT draft (untitled)"
+    }
+    if {$failed} {
+        return -options $opts "STXT live restore not completed: $msg"
+    }
+    return 1
 }
 proc setAlternatingColor {w col1 col2 alt start end} {
      set col "";
@@ -5052,6 +5300,47 @@ proc formatAsTable {w} {
    }
 }
 ############################################################
+# Embedded HLT keeps only a file extension, not its original
+# path. Use the same bounded literal extension accepted by restore.
+proc hlt:embeddedExtension {mappedFile} {
+    set ext [string range [file extension $mappedFile] 1 end];
+    if {$ext eq ""} {return bin;}
+    if {![hlt:validExtension $ext]} {
+        error "Unsupported embedded attachment extension; use reference mode instead.";
+    }
+    return $ext;
+}
+# A style record is Tcl LIST DATA, not a script. Use only the
+# documented style options already emitted by the HLT serializer.
+proc hlt:tagOptions {} {
+    return {-background -bgstipple -borderwidth -elide -fgstipple -font -foreground -justify -lmargin1 -lmargin2 -offset -overstrike -relief -rmargin -spacing1 -spacing2 -spacing3 -tabs -underline -wrap};
+}
+proc hlt:tagSpecification {w tag} {
+    set spec [list $tag];
+    foreach option [hlt:tagOptions] {
+        set value [$w tag cget $tag $option];
+        if {$value ne ""} {lappend spec $option $value;}
+    }
+    return $spec;
+}
+proc hlt:parseTagSpec {spec} {
+    if {[catch {set n [llength $spec]}] || !$n || $n%2!=1 ||
+        $n>1+2*[llength [hlt:tagOptions]]} {error "Invalid HLT tag specification.";}
+    set tag [lindex $spec 0];
+    if {$tag eq "" || [string first \x00 $tag]>=0} {error "Invalid HLT tag name.";}
+    set seen {};
+    foreach {option value} [lrange $spec 1 end] {
+        if {$option ni [hlt:tagOptions] || $option in $seen || [string first \x00 $value]>=0} {
+            error "Unsupported or repeated HLT tag option.";
+        }
+        lappend seen $option;
+    }
+    return $spec;
+}
+proc hlt:configureTag {w spec} {
+    set values [hlt:parseTagSpec $spec];
+    $w tag configure {*}$values;
+}
 proc hlt:save {w args} \
 {
     global image_filenames;
@@ -5075,17 +5364,18 @@ proc hlt:save {w args} \
          set end [lindex $args 1];
     }
 
+    set clipboardCopy [expr {"clipboardCopy" in $args}];
     set savingToFile 0;
     if {[lsearch $args "savingToFile"] != -1} {
         set savingToFile 1;
     }
     set tillEnd 0;
-    if {[$w index $end] == [$w index end]} {
+    if {($clipboardCopy && [$w compare $end == end]) || (!$clipboardCopy && [$w index $end] == [$w index end])} {
         set end [$w index "$end - 1 char"];
         set tillEnd 1;
     }
     set fromStart 0;
-    if {[$w index $start] == [$w index 1.0]} {
+    if {($clipboardCopy && [$w compare $start == 1.0]) || (!$clipboardCopy && [$w index $start] == [$w index 1.0])} {
         set fromStart 1;
     }
 
@@ -5097,7 +5387,7 @@ proc hlt:save {w args} \
     append dump [$w dump -all $start $end]
     
 
-    if {$fromStart && $tillEnd} {
+    if {$fromStart && $tillEnd && !$clipboardCopy} {
          lappend save BG [$w cget -background];
          lappend save DF [$w cget -font];
     }
@@ -5109,27 +5399,22 @@ proc hlt:save {w args} \
         {
             tagoff  \
             {
-                if {[lsearch $tags $value] == -1} {
+                if {$clipboardCopy && $value eq "sel"} continue;
+                if {[lsearch -exact $tags $value] == -1} {
                    lappend tags $value;
-                   # add attributes of a tag
-                   set exec " $value"
-                   set keys {}
-                   lappend keys -background -bgstipple -borderwidth -elide -fgstipple
-                   lappend keys -font -foreground -justify -lmargin1 -lmargin2 -offset
-                   lappend keys -overstrike -relief -rmargin -spacing1 -spacing2
-                   lappend keys -spacing3 -tabs -underline -wrap
-                   foreach k $keys \
-                   { 
-                       set v [$w tag cget $value $k]
-                       if {$v != ""} { append exec " $k \{$v\}" }
-                   }
-                
-                   lappend save P $exec 
+                   lappend save P [hlt:tagSpecification $w $value];
                 }
                 lappend save /S $value 
             }
             tagon  \
             {
+                if {$clipboardCopy && $value eq "sel"} continue;
+                # Also serialize a tag first seen at its start,
+                # including one that remains active to the end.
+                if {[lsearch -exact $tags $value] == -1} {
+                    lappend tags $value;
+                    lappend save P [hlt:tagSpecification $w $value];
+                }
                 if {[string first target_ $value] == 0 } {
                     set tag [string range $value 7 end];
                     if {[info exists external_hyperrefs($tag)]} {
@@ -5202,16 +5487,17 @@ proc hlt:save {w args} \
                 global embedded_content_on_single_line;
                 if {[info exists sound_filenames($value)]} {
                     set fname [set sound_filenames($value)];
+                    set mappedFile $fname;
                     if {$savingToFile} {
                         set fname [relativizeFileName $fname];
                      }
                      if  {$do_embed_images} {
-                         set embedded_text [base64::encode [read_file_contents $fname]];
+                         set embedded_text [base64::encode [read_file_contents [file normalize $mappedFile]]];
                          if {$embedded_content_on_single_line} {
                              set embedded_text [regsub -all "\n" $embedded_text " "];
                          }
                          lappend save EM;
-                         set ext [regsub -all {^.*\.([^.]*)$} $fname {\1}];
+                         set ext [hlt:embeddedExtension $mappedFile];
                          lappend save [list M $ext $embedded_text];
                      } else {
                          lappend save M;
@@ -5219,6 +5505,7 @@ proc hlt:save {w args} \
                      }
                 } elseif {[info exists general_filenames($value)]} {
                     set fname [set general_filenames($value)];
+                    set mappedFile $fname;
                     if {$savingToFile} {
                         set fname [relativizeFileName $fname];
                      }
@@ -5228,7 +5515,7 @@ proc hlt:save {w args} \
                     set ftype [$value cget -text];
                     if {$ftype == "N" || $ftype == "C" || $ftype == "V" || $ftype == "G" } {
                        if  {$do_embed_images} {
-                         set embedded_text [base64::encode [read_file_contents $fname]];
+                         set embedded_text [base64::encode [read_file_contents [file normalize $mappedFile]]];
                          if {$embedded_content_on_single_line} {
                              set embedded_text [regsub -all "\n" $embedded_text " "];
                          }
@@ -5278,12 +5565,12 @@ proc hlt:save {w args} \
                       }
                     } else {
                        if  {$do_embed_images} {
-                         set embedded_text [base64::encode [read_file_contents $fname]];
+                         set embedded_text [base64::encode [read_file_contents [file normalize $mappedFile]]];
                          if {$embedded_content_on_single_line} {
                              set embedded_text [regsub -all "\n" $embedded_text " "];
                          }
                          lappend save EF;
-                         set ext [regsub -all {^.*\.([^.]*)$} $fname {\1}];
+                         set ext [hlt:embeddedExtension $mappedFile];
                          lappend save [list $ftype $ext $embedded_text];
                       } else {
                          lappend save $ftype;
@@ -5331,6 +5618,9 @@ proc randString {} {
 proc get_current_folder {} {
     global current_file;
     global tmpdir;
+    if {[info exists ::spectral_hlt_restore_path]} {
+        return [file dirname $::spectral_hlt_restore_path];
+    }
     if {$current_file == ""} {
         return $tmpdir;
     } elseif {[string first "/" $current_file] == -1} {
@@ -5495,28 +5785,48 @@ proc insertMedia {w} {
         return;
     }
     set pos [$w index insert];
-    set btn $w.[randString];
-    $w window create $pos -create " button $btn  -image $play_image -command \"playMedia $fname\" -background #ccd3f7 -activebackground #a78737";
-    after 1000 "setTooltip $btn $fname";
-    set sound_filenames($btn) $fname;
-    after 2000 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"$fname\"\}";
-    after 2000 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"$fname\"\}";
+    insertMediaFile $w $pos $fname;
 }
 
 array set general_filenames {};
 
+proc spectral_note_menu_for_widget {btn} {
+    global general_filenames;
+    if {[winfo exists $btn] && [info exists general_filenames($btn)]} {
+        showNoteMenu $btn $general_filenames($btn);
+    }
+}
+proc spectral_media_menu_for_widget {btn} {
+    global sound_filenames;
+    if {[winfo exists $btn] && [info exists sound_filenames($btn)]} {
+        showMediaMenu $btn $sound_filenames($btn);
+    }
+}
 proc bind_note_button_context_menu {btn fname {remaining_retries 20}} {
+    global general_filenames;
     if {![winfo exists $btn]} {
         if {$remaining_retries > 0} {
-            after 250 [list bind_note_button_context_menu $btn $fname [expr {$remaining_retries - 1}]]
+            # No stale filename is needed; the current local widget
+            # mapping is checked when it becomes materialized.
+            after 250 [list bind_note_button_context_menu $btn {} [expr {$remaining_retries - 1}]];
         }
-        return 0
+        return 0;
     }
-
-    bind $btn <ButtonPress-3> [list showNoteMenu $btn $fname]
-    bind $btn <ButtonPress-2> [list showNoteMenu $btn $fname]
-    catch {setTooltip $btn $fname}
-    return 1
+    if {![info exists general_filenames($btn)]} {return 0;}
+    # Tk performs percent substitution even inside a quoted Tcl
+    # list. Keep all arbitrary attachment data out of bind scripts.
+    bind $btn <ButtonPress-3> {spectral_note_menu_for_widget %W};
+    bind $btn <ButtonPress-2> {spectral_note_menu_for_widget %W};
+    catch {setTooltip $btn $general_filenames($btn)};
+    return 1;
+}
+proc bind_media_button_context_menu {btn fname} {
+    global sound_filenames;
+    if {![winfo exists $btn] || ![info exists sound_filenames($btn)]} {return 0;}
+    bind $btn <ButtonPress-3> {spectral_media_menu_for_widget %W};
+    bind $btn <ButtonPress-2> {spectral_media_menu_for_widget %W};
+    catch {setTooltip $btn $sound_filenames($btn)};
+    return 1;
 }
 
 proc heal_note_button_bindings {{verbose 1}} {
@@ -5529,8 +5839,8 @@ proc heal_note_button_bindings {{verbose 1}} {
         if {[winfo exists $btn]} {
             set right_click [bind $btn <ButtonPress-3>]
             set middle_click [bind $btn <ButtonPress-2>]
-            if {[string first showNoteMenu $right_click] < 0 ||
-                [string first showNoteMenu $middle_click] < 0} {
+            if {$right_click ne {spectral_note_menu_for_widget %W} ||
+                $middle_click ne {spectral_note_menu_for_widget %W}} {
                 if {[bind_note_button_context_menu $btn $fname 0]} {
                     incr healed
                 }
@@ -5559,73 +5869,50 @@ proc insertFileReference {w} {
         return;
     }
     set pos [$w index insert];
-    set btn $w.[randString];
-    $w window create $pos -create " button $btn  -text F -relief flat -command \{showFile \"$fname\"\} -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0  -font {Consolas 10}";
-    after 1000 "setTooltip $btn \{$fname\}";
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
+    insertGeneralFile $w $pos $fname F;
+    return $fname;
 }
 
 proc add_file_at {pos fname} {
-    global general_filenames;
-    set btn .t.[randString];
-    .t window create $pos -create " button $btn  -text F -relief flat -command \{showFile \"$fname\"\} -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0  -font {Consolas 10}";
-    after 1000 "catch \"setTooltip $btn \\\{$fname\\\}\"";
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
+    insertGeneralFile .t $pos $fname F;
+    return $fname;
 }
 
 proc add_media_file_at {pos fname} {
     insertMediaFile .t $pos $fname;
 }
 
+# The dialog has selected a local new note path. Do not overwrite an
+# existing note on a generated-name collision or interpret a pipe
+# as a subprocess. Preserve a partially written new file for recovery.
+proc spectral_writeNewNoteFile {fname text} {
+    set fname [file normalize $fname];
+    set bytes [encoding convertto utf-8 $text];
+    set fp [open $fname {WRONLY CREAT EXCL} 0600];
+    try {
+        fconfigure $fp -encoding binary -translation binary;
+        puts -nonewline $fp $bytes;
+        flush $fp;
+    } finally {close $fp;}
+    if {[read_file_contents $fname] ne $bytes} {error "New note readback did not verify.";}
+    return $fname;
+}
 proc actually_add_note {w args} {
-   
-  set fname $args;
-
-   set txt [$w.input get 1.0 end];
-   set fp [open $fname w];
-   fconfigure $fp -encoding utf-8
-   puts -nonewline $fp $txt;
-   close $fp;
-   global modified;
-   set modified 1;
-
-    global general_filenames;
-    set pos [.t index insert];
-    set btn .t.[randString];
-
-    .t window create $pos -create " button $btn  -text N -relief flat -command \"showFile \\\"$fname\\\"\" -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0 -font {Consolas 10}" ;
-
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
+    if {[llength $args] != 1} {error "A local note filename is required.";}
+    set fname [spectral_writeNewNoteFile [lindex $args 0] [$w.input get 1.0 end]];
+    insertGeneralFile .t [.t index insert] $fname N;
+    global modified;
+    set modified 1;
     return 1;
 }
 
 proc create_note {pos txt} {
-    global spectral_subfolder;
-    global general_filenames;
-    set rnd [randString];
-    catch {file mkdir "[get_current_folder]/${spectral_subfolder}"}
-    set fname "[get_current_folder]/${spectral_subfolder}/${rnd}.txt";
-
-    set btn ".t.${rnd}";
-
-    set fp [open $fname w];
-    fconfigure $fp -encoding utf-8
-    puts -nonewline $fp $txt;
-    close $fp;
+    set fname [hlt:writeEmbeddedFile txt [encoding convertto utf-8 $txt]];
+    insertGeneralFile .t $pos $fname N;
     global modified;
     set modified 1;
-
-    .t window create $pos -create " button $btn  -text N -relief flat -command \"showFile \\\"$fname\\\"\" -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0 -font {Consolas 10} " ;
-
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
     return "";
 }
-
-
 
 proc insert_image {pos fname {tag ""} } {
     global image_filenames;
@@ -5846,27 +6133,83 @@ proc insert_text {pos txt {tag ""}} {
 
 }
 
-proc actually_edit_note {w args} {
-   
-   set fname $args;
-   set txt [$w.input get 1.0 end];
-   set fp [open $fname w];
-   fconfigure $fp -encoding utf-8
-   puts -nonewline $fp $txt;
-   close $fp;
+# Existing local note edits are revision-bound to the exact file opened
+# in this modal dialog. A token is local process state, never a path or
+# remote capability. Its lifetime is the dialog; uncertainty revokes it.
+proc spectral_note_edit_precommit {token w intended} {
+    global spectral_note_edit_sessions
+    if {![info exists spectral_note_edit_sessions($token)]} {
+        error "Note edit revision is unavailable. Keep your draft and reopen the note."
+    }
+    set proof $spectral_note_edit_sessions($token)
+    set original [dict get $proof source]
+    set requested [dict get $proof requested]
+    if {![::spectral_tk_source_guard::same $original [::spectral_tk_source_guard::snapshot $requested]]} {
+        error "The note changed outside Spectral. Keep your draft and reopen the note."
+    }
+    set companion [::spectral_tk_source_guard::companionSnapshot [dict get $original path]]
+    if {[dict get $companion exists] ||
+        ![::spectral_tk_source_guard::same [dict get $proof companion] $companion]} {
+        error "The note acquired or changed a rich companion. Use Open Note on Spectral; keep your draft."
+    }
+    if {[$w.input get 1.0 end-1c] ne $intended} {
+        error "The note draft changed during save. No write; try saving the current draft."
+    }
+}
 
+proc actually_edit_note {w args} {
+    global spectral_note_edit_sessions
+    if {[llength $args] != 1 || ![info exists spectral_note_edit_sessions([lindex $args 0])]} {
+        tk_messageBox -icon warning -type ok -title "Note not saved" -message "No verified open note revision. Keep your draft and reopen the note."
+        return 0
+    }
+    set token [lindex $args 0]
+    if {[catch {
+        set original [dict get $spectral_note_edit_sessions($token) source]
+        set intended [$w.input get 1.0 end-1c]
+        spectral_note_edit_precommit $token $w $intended
+        set bytes [::spectral_tk_source_guard::planBytes $original $intended]
+        lassign [::spectral_tk_source_guard::replaceRaw $original $bytes $::spectral_tk_source_guard::MAX_BYTES \
+            [list spectral_note_edit_precommit $token $w $intended]] outcome saved
+    } msg opts]} {
+        if {[dict get $opts -errorcode] eq {SPECTRAL SAVE_UNCONFIRMED}} {
+            unset -nocomplain spectral_note_edit_sessions($token)
+            tk_messageBox -icon warning -type ok -title "Note save unconfirmed" -message "$msg\nThe dialog and draft are retained. Inspect the file before reopening; do not retry this uncertain revision."
+        } else {
+            tk_messageBox -icon warning -type ok -title "Note not saved" -message "$msg\nThe dialog and draft are retained."
+        }
+        return 0
+    }
+    unset -nocomplain spectral_note_edit_sessions($token)
+    return 1
 }
 
 proc editNoteFile {fname} {
-  if {[file exists "${fname}.hlt"]} {
-      tk_messageBox -message "This note has rich text content.\n Please use the \"Open Note on Spectral\" menu"
-  } else {
-    set fp [open $fname r];
-    fconfigure $fp -encoding utf-8
-    set cont [read $fp];
-    close $fp;
-    show_text_input addNote $cont "Edit Note" actually_edit_note 600 400 {} $fname; 
-  } 
+    global spectral_note_edit_sessions spectral_note_edit_sequence
+    # Keep the original final path component for the symlink/identity
+    # check; a later change in the process working directory is irrelevant.
+    set requested [file join [pwd] $fname]
+    if {[file exists "$requested.hlt"]} {
+        tk_messageBox -message "This note has rich text content.\nPlease use the \"Open Note on Spectral\" menu"
+        return
+    }
+    if {[catch {
+        set proof [::spectral_tk_source_guard::openSnapshot $requested]
+        if {[dict get $proof companion exists]} {
+            error "This note has rich text content. Please use Open Note on Spectral."
+        }
+        dict set proof requested $requested
+    } msg]} {
+        tk_messageBox -icon warning -type ok -title "Cannot open note for editing" -message $msg
+        return
+    }
+    set token "local-note-[incr spectral_note_edit_sequence]"
+    set spectral_note_edit_sessions($token) $proof
+    try {
+        show_text_input addNote [dict get $proof source logical] "Edit Note" actually_edit_note 600 400 {} $token
+    } finally {
+        unset -nocomplain spectral_note_edit_sessions($token)
+    }
 }
 
 proc cmdhistory { {re {}} } {
@@ -6435,11 +6778,11 @@ proc searchInNotes {} {
 }
 
 proc copyContentToClipboard {fname} {
-    set fp [open $fname r];
+    set fp [open [file normalize $fname] r];
     set cont [read $fp];
     close $fp;
     clipboard clear;
-    clipboard append $cont;
+    clipboard append -- $cont;
 }
 
 set fileToCompareAgainst "";
@@ -6939,11 +7282,20 @@ proc invoke_note_context_menu_callback {callback_proc fname index btn} {
     uplevel #0 [list $callback_proc $fname $index $btn]
 }
 
+proc copyAttachmentPathToClipboard {fname} {
+    clipboard clear;
+    clipboard append -- $fname;
+}
+proc showNoteTypeMessage {btn} {
+    tk_messageBox -message [getNoteType $btn];
+}
+
 proc showNoteMenu {btn fname} {
     global fileToCompareAgainst;
     global comment_tags;
     global comment_checksums;
     global extra_note_context_menu_items;
+    set fname [file normalize $fname];
     
     catch {destroy .menu4}
     set x [winfo pointerx .]
@@ -6955,32 +7307,31 @@ proc showNoteMenu {btn fname} {
    
     set pos [.t index "@$x,$y"];
     set pos2 [.t index "$pos+1c"];
-    .menu4 add command -label "Edit Note" -command "editNoteFile \"$fname\"";
-    .menu4 add command -label "Copy File Name" -command "clipboard clear; clipboard append \"$fname\"";
-    .menu4 add command -label "Open Note on Spectral" -command "openNoteFile \"$fname\"";
-    .menu4 add command -label "Show in Explorer" -command "showFileInExplorer \"$fname\"";
+    .menu4 add command -label "Edit Note" -command [list editNoteFile $fname];
+    .menu4 add command -label "Copy File Name" -command [list copyAttachmentPathToClipboard $fname];
+    .menu4 add command -label "Open Note on Spectral" -command [list openNoteFile $fname];
+    .menu4 add command -label "Show in Explorer" -command [list showFileInExplorer $fname];
     .menu4 add command -label "Choose File to Compare Against" -command [list choose_note_file_to_compare_against $btn $fname];
     .menu4 add command -label "Compare with file chosen for comparison" -command [list compare_note_with_chosen_file $btn $fname line];
-    .menu4 add command -label "Copy content to Clipboard" -command "copyContentToClipboard \"$fname\"";
+    .menu4 add command -label "Copy content to Clipboard" -command [list copyContentToClipboard $fname];
     
-     set getNoteTypeCmd {tk_messageBox -message [getNoteType }; append getNoteTypeCmd $btn; append getNoteTypeCmd {]};
-    .menu4 add command -label "Show Note Type" -command $getNoteTypeCmd;
+    .menu4 add command -label "Show Note Type" -command [list showNoteTypeMessage $btn];
     if {$btntxt == "C" || $btntxt == "V" || $btntxt == "G" } {
-        .menu4 add command -label "Convert back to Ordinary Note" -command "convertToOrdinaryNote $btn";   
+        .menu4 add command -label "Convert back to Ordinary Note" -command [list convertToOrdinaryNote $btn];
     }
     
     if {$btntxt == "C"} {
-       .menu4 add command -label "Show comment Extent" -command "showCommentExtent $btn ";
-       .menu4 add command -label "Redefine comment applicability" -command "convertNoteToComment $btn ";
-       .menu4 add command -label "Check comment checksum" -command "checkSingleCommentChecksum $btn ";
-       .menu4 add command -label "Update comment checksum" -command "updateCommentChecksum $btn "; 
+       .menu4 add command -label "Show comment Extent" -command [list showCommentExtent $btn];
+       .menu4 add command -label "Redefine comment applicability" -command [list convertNoteToComment $btn];
+       .menu4 add command -label "Check comment checksum" -command [list checkSingleCommentChecksum $btn];
+       .menu4 add command -label "Update comment checksum" -command [list updateCommentChecksum $btn];
        set cmttag [set comment_tags($btn)];
        set tagranges [.t tag ranges $cmttag];
        foreach {start end} $tagranges {
            .t tag add sel $start $end;
        }
     } elseif {$btntxt == "N" } {
-        .menu4 add command -label "Convert note to comment" -command "convertNoteToComment $btn ";
+        .menu4 add command -label "Convert note to comment" -command [list convertNoteToComment $btn];
         
         .menu4 add cascade -label "Convert to verifier" -menu [menu .menu4.verifier  -tearoff 0];
         .menu4 add cascade -label "Convert to generator" -menu [menu .menu4.generator  -tearoff 0];
@@ -6988,10 +7339,10 @@ proc showNoteMenu {btn fname} {
         global global_all_verifiers;
         global global_all_generators;
         foreach verifier [array names global_all_verifiers] {
-            .menu4.verifier add command -label $verifier -command "convertNoteToVerifier $verifier $btn ";
+            .menu4.verifier add command -label $verifier -command [list convertNoteToVerifier $verifier $btn];
         }
         foreach generator [array names global_all_generators] {
-            .menu4.generator add command -label $generator -command "convertNoteToGenerator $generator $btn ";
+            .menu4.generator add command -label $generator -command [list convertNoteToGenerator $generator $btn];
         }
     }
     set note_index [note_button_text_index $btn]
@@ -7046,6 +7397,7 @@ proc strdiff_files_and_log {granularity file1 file2} {
 }
 
 proc showMediaMenu {btn fname} {
+    set fname [file normalize $fname];
     catch {destroy .menu5}
     set x [winfo pointerx .]
     set y [winfo pointery .]
@@ -7053,31 +7405,17 @@ proc showMediaMenu {btn fname} {
    
     set pos [.t index "@$x,$y"];
     set pos2 [.t index "$pos+1c"];
-    .menu5 add command -label "Copy File Name" -command "clipboard clear; clipboard append \"$fname\"";
-    .menu5 add command -label "Show in Explorer" -command "showFileInExplorer \"$fname\"";
+    .menu5 add command -label "Copy File Name" -command [list copyAttachmentPathToClipboard $fname];
+    .menu5 add command -label "Show in Explorer" -command [list showFileInExplorer $fname];
     tk_popup .menu5 $x $y
 }
 
 
 proc insert_note_button {pos txt} {
-   global spectral_subfolder;
-   set fname "[get_current_folder]/${spectral_subfolder}/[randString].txt";;
-   set fp [open $fname w];
-   fconfigure $fp -encoding utf-8
-   puts -nonewline $fp $txt;
-   close $fp;
-   global modified;
-   set modified 1;
-
-    global general_filenames;
-    set btn .t.[randString];
-
-    .t window create $pos -create " button $btn  -text N -relief flat -command \"showFile \\\"$fname\\\"\" -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0 -font {Consolas 10}" ;
-
-    ####after 2000 "bind $btn <ButtonPress-3> \"showFileInExplorer \\\"$fname\\\"\"";
-    
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
+    set fname [hlt:writeEmbeddedFile txt [encoding convertto utf-8 $txt]];
+    insertGeneralFile .t $pos $fname N;
+    global modified;
+    set modified 1;
     update;
     return $fname;
 }
@@ -7100,13 +7438,35 @@ proc insertNoteFile {w} {
 
 proc insertGeneralFile {w pos fname symb} {
     global general_filenames;
-    global comment_tags;
-    global comment_checksums;
-    set btn $w.[randString];
-    $w window create $pos -create " button $btn  -text $symb -relief flat -command \"showFile \\\"$fname\\\"\" -background #ccd3f7 -activebackground #a78737  -padx 0 -pady 0  -font {Consolas 10}";
-
-    after 2000 [list bind_note_button_context_menu $btn $fname]
-    set general_filenames($btn) $fname;
+    global sound_filenames;
+    set fname [file normalize $fname];
+    # Restore a materialized, locally owned Button rather than a
+    # lazy interpolated creation script. Filename and symbol are
+    # literal Tcl values, including spaces, quotes, [] and $.
+    set btn "";
+    for {set attempt 0} {$attempt < 16} {incr attempt} {
+        set candidate "$w.[randString]";
+        if {![winfo exists $candidate] && ![info exists general_filenames($candidate)] &&
+            ![info exists sound_filenames($candidate)] && $candidate ni [$w window names]} {
+            set btn $candidate;
+            break;
+        }
+    }
+    if {$btn eq ""} {error "Cannot allocate a unique local note button.";}
+    try {
+        button $btn -text $symb -relief flat -command [list showFile $fname] -background #ccd3f7 -activebackground #a78737 -padx 0 -pady 0 -font {Consolas 10};
+        $w window create $pos -window $btn;
+        set general_filenames($btn) $fname;
+    } on error {message options} {
+        # Only this newly reserved name can be removed. The note
+        # sidecar itself and all existing rich elements stay intact.
+        if {[winfo exists $btn]} {catch {destroy $btn};}
+        unset -nocomplain general_filenames($btn);
+        return -options $options $message;
+    }
+    # The direct button exists now, so no timer or lazy script is
+    # needed to install its context-menu bindings.
+    catch {bind_note_button_context_menu $btn $fname};
     return $btn;
 }
 proc playMedia {fname} {
@@ -7229,14 +7589,30 @@ proc sortuniq {fname args} {
 }
 proc insertMediaFile {w pos fname} {
     global sound_filenames;
-    set btn $w.[randString];
+    global general_filenames;
     global play_image;
-    button $btn -relief flat -image $play_image -command [list playMedia $fname]
-    $w window create $pos -window $btn
-    foreach event {<ButtonPress-3> <ButtonPress-2>} {
-        bind $btn $event [list showMediaMenu $btn $fname]
+    set fname [file normalize $fname];
+    set btn "";
+    for {set attempt 0} {$attempt < 16} {incr attempt} {
+        set candidate "$w.[randString]";
+        if {![winfo exists $candidate] && ![info exists sound_filenames($candidate)] &&
+            ![info exists general_filenames($candidate)] && $candidate ni [$w window names]} {
+            set btn $candidate;
+            break;
+        }
     }
-    set sound_filenames($btn) $fname;
+    if {$btn eq ""} {error "Cannot allocate a unique local media button.";}
+    try {
+        button $btn -relief flat -image $play_image -command [list playMedia $fname];
+        $w window create $pos -window $btn;
+        set sound_filenames($btn) $fname;
+    } on error {message options} {
+        if {[winfo exists $btn]} {catch {destroy $btn};}
+        unset -nocomplain sound_filenames($btn);
+        return -options $options $message;
+    }
+    catch {bind_media_button_context_menu $btn $fname};
+    return $fname;
 }
 proc insertScreenshot {w} {
     global spectral_subfolder;
@@ -7441,11 +7817,10 @@ proc showInExplorer {imagename pos} {
 
 
 proc showFileInExplorer {fname} {
-    regsub -all {/} $fname {\\\\} fname
-    catch  {
-      set fp [open "| explorer.exe /select,$fname" r];
-      close $fp;
-    }
+    # One fixed executable and one literal selection argument. Never
+    # construct an open-pipeline string from a filename.
+    set nativePath [file nativename [file normalize $fname]];
+    catch {exec -- explorer.exe "/select,$nativePath" &};
 }
 
 proc insertPhotoFile {w fname} {
@@ -7500,24 +7875,155 @@ proc absolutizeFileNameAux {current_file fname} {
 
 proc absolutizeFileName {fname} {
     global current_file;
+    if {[info exists ::spectral_hlt_restore_path]} {
+        return [absolutizeFileNameAux $::spectral_hlt_restore_path $fname];
+    }
     return [absolutizeFileNameAux $current_file $fname];
 }
 
 proc relativizeFileName {fname} {
-     #puts stderr relativizeFileName;
-     global current_file;
-     set current_folder "";
-     if {$current_file !=""} {
-         regsub -all {/[^/]*$} $current_file {} current_folder;
-         set len [string length $current_folder];
-         if {[string range $fname 0 [expr $len - 1]] == $current_folder} {
-               set fname [string range $fname [expr $len + 1] end];
-         }
-     }
-     return $fname;
+    global current_file;
+    if {$current_file eq ""} {return $fname;}
+    # Only a literal directory boundary is relative. A sibling whose
+    # name merely shares the prefix (project vs project2) is not below
+    # this source folder; preserve its original path rather than
+    # dropping characters and breaking the note/media reference.
+    set folder [file dirname $current_file];
+    set prefix "[string trimright $folder /]/";
+    if {[string first $prefix $fname] == 0} {
+        return [string range $fname [string length $prefix] end];
+    }
+    return $fname;
 }
 
-
+# Restore embedded HLT bytes only to a freshly allocated local
+# sidecar. The HLT supplies literal content and an extension, never
+# a path or a command. A name collision cannot overwrite an old note.
+# Strict HLT main-open preflight checks the entire token stream
+# before restoring text, tags or allocating any attachment. Wrapped
+# standard base64 is accepted, ambiguous/truncated representations
+# are not. Legacy non-main decode remains compatible.
+proc hlt:validExtension {ext} {
+    expr {[regexp {\A[A-Za-z0-9_-]{1,64}\Z} $ext]}
+}
+proc hlt:decodeEmbedded {value strict} {
+    if {!$strict} {return [base64::decode $value];}
+    set compact [regsub -all {[ \t\r\n]} $value {}];
+    if {[catch {set data [binary decode base64 -strict $compact]}] ||
+        [binary encode base64 $data] ne $compact} {
+        error "Invalid or noncanonical embedded HLT base64.";
+    }
+    return $data;
+}
+# Named HLT references are relative to the actual document folder,
+# never process CWD. This deliberately excludes the legacy fallback
+# from strict main restore; it could silently choose a decoy file.
+proc hlt:resolveReference {value loading strict {media 0}} {
+    if {!$strict} {
+        if {$loading} {return [absolutizeFileName $value];}
+        return $value;
+    }
+    if {$value eq "" || [string first \x00 $value]>=0} {error "Invalid HLT attachment reference.";}
+    if {[file pathtype $value] eq "absolute"} {
+        set path [file normalize $value];
+    } elseif {$loading && [file pathtype $value] eq "relative"} {
+        global current_file;
+        if {[info exists ::spectral_hlt_restore_path] && $::spectral_hlt_restore_path ne ""} {
+            set base [file dirname [file normalize $::spectral_hlt_restore_path]];
+        } elseif {[info exists current_file] && $current_file ne ""} {
+            set base [file dirname [file normalize $current_file]];
+        } else {error "A named HLT folder is required for relative references.";}
+        set path [file normalize [file join $base $value]];
+    } else {error "Unmapped or nonlocal HLT attachment path.";}
+    if {[file isfile $path]} {return $path;}
+    # Existing local media references can omit the generated .mp3
+    # suffix. Only that documented media case gets a literal fallback.
+    if {$media && [file isfile "$path.mp3"]} {return "$path.mp3";}
+    error "Referenced attachment not found in the HLT document context; original companion preserved: $value";
+}
+proc hlt:preflight {save {resolveReferences 0}} {
+    if {[catch {set n [llength $save]}] || $n%2} {error "Incomplete HLT token pair; original companion preserved.";}
+    foreach {key value} $save {
+        switch -- $key {
+            P - E {hlt:parseTagSpec $value;}
+            T - BG - DF {}
+            S - /S {
+                if {$value eq "" || [string first \x00 $value]>=0} {error "Invalid HLT tag.";}
+            }
+            N - F - M - I {
+                if {$value eq "" || [string first \x00 $value]>=0} {error "Invalid HLT attachment reference.";}
+                if {$resolveReferences} {hlt:resolveReference $value 1 1 [expr {$key eq "M"}];}
+            }
+            EXT {
+                if {[llength $value]!=2 || [lindex $value 0] eq "" || [lindex $value 1] eq ""} {error "Invalid HLT external reference.";}
+            }
+            C - V - G {
+                if {[llength $value]!=3 || [lindex $value 2] eq ""} {error "Invalid HLT note metadata.";}
+                if {$resolveReferences} {hlt:resolveReference [lindex $value 2] 1 1;}
+            }
+            EI - EN {hlt:decodeEmbedded $value 1;}
+            EC - EV - EG {
+                if {[llength $value]!=3} {error "Invalid embedded HLT note metadata.";}
+                hlt:decodeEmbedded [lindex $value 2] 1;
+            }
+            EM - EF {
+                set expected [expr {$key eq "EM" ? "M" : "F"}];
+                if {[llength $value]!=3 || [lindex $value 0] ne $expected ||
+                    ![hlt:validExtension [lindex $value 1]]} {error "Invalid embedded HLT file metadata.";}
+                hlt:decodeEmbedded [lindex $value 2] 1;
+            }
+            default {error "Unsupported HLT token: $key; original companion preserved.";}
+        }
+    }
+}
+# Tk tag bindings expand percent substitutions before evaluation.
+# Store no arbitrary hyperlink name in the binding script. Resolve
+# the actual current tag at the event's local widget/position.
+proc hlt:followAt {widget x y} {
+    set index [$widget index "@$x,$y"];
+    foreach tag [lreverse [$widget tag names $index]] {
+        if {[string first "hyperref_" $tag]==0 && [string length $tag]>9} {
+            followTarget [string range $tag 9 end];
+            return;
+        }
+    }
+}
+proc hlt:bindHyperref {w tag} {
+    if {[string first "hyperref_" $tag]==0} {
+        set linkTag $tag;
+    } elseif {[string first "target_" $tag]==0} {
+        set linkTag "hyperref_[string range $tag 7 end]";
+    } else {return;}
+    $w tag bind $linkTag <Control-ButtonRelease-1> {hlt:followAt %W %x %y; break};
+}
+proc hlt:writeEmbeddedFile {ext data} {
+    global spectral_subfolder;
+    if {![hlt:validExtension $ext]} {
+        error "Unsafe embedded HLT file extension.";
+    }
+    set folder [file normalize [file join [get_current_folder] $spectral_subfolder]];
+    file mkdir $folder;
+    for {set attempt 0} {$attempt < 16} {incr attempt} {
+        set stem [randString];
+        if {![regexp {\A[A-Za-z][A-Za-z0-9_-]{0,64}\Z} $stem]} {error "Invalid local embedded filename.";}
+        set path [file join $folder "$stem.$ext"];
+        if {[catch {set fp [open $path {WRONLY CREAT EXCL} 0600]} message options]} {
+            if {[lindex [dict get $options -errorcode] 1] eq "EEXIST"} {continue;}
+            return -options $options $message;
+        }
+        # Exclusive creation proves ownership of this new path, but
+        # on I/O/verification failure keep it recoverable rather than
+        # removing a potentially changed file.
+        try {
+            fconfigure $fp -translation binary -encoding binary;
+            puts -nonewline $fp $data;
+            flush $fp;
+        } finally {close $fp;}
+        if {[read_file_contents $path] ne $data} {error "Embedded HLT attachment readback did not verify.";}
+        return $path;
+    }
+    error "Cannot allocate an unused embedded HLT filename.";
+}
 proc hlt:restore {w save args} \
 {   
     #puts $save;
@@ -7536,6 +8042,7 @@ proc hlt:restore {w save args} \
   global global_generator_names;
   
     set update_frozen 1;
+    set strictRestore [expr {"strictRestore" in $args}];
     set toupper 0;
     set tolower 0;
     set camelcase 0;
@@ -7568,17 +8075,13 @@ proc hlt:restore {w save args} \
         set tagsonly 1;
     }
 
-    catch {file mkdir "[get_current_folder]/${spectral_subfolder}"}
-
     if {$global_tagsonly} {
         set tagsonly 1;
     }
     if {[catch {
     
-    set slave [::safe::interpCreate];
-    interp alias $slave .t {} .t
-    interp alias $slave $w {} $w
-    $slave eval [list set w $w];
+    if {$strictRestore} {hlt:preflight $save [expr {"loadingFromFile" in $args}];}
+    catch {file mkdir "[get_current_folder]/${spectral_subfolder}"};
     # empty the text widget
     if {[llength $args] == 0} {
         $w delete 1.0 end;
@@ -7617,25 +8120,10 @@ proc hlt:restore {w save args} \
        # puts stderr "$key :--> $value";
         switch $key \
         {
-            E   { 
-                if {$pass == 1} {
-                    regsub -all {[;\"\\\[\]]} $value {} value;
-                    set cmd "\$w tag configure ";
-                    append cmd $value;
-                    if [ catch { $slave eval $cmd; } msg ] {
-                         addToStatus $msg;
-                    }
-                }
-            }
-            P   { 
-                if {$pass == 1} {
-                    regsub -all {[;\"\\\[\]]} $value {} value;
-                    set cmd "\$w tag configure ";
-                    append cmd $value;
-                    if [ catch { $slave eval $cmd; } msg ] {
-                         addToStatus $msg;
-                    }
-
+            E - P {
+                if {$pass == 1 && [catch {hlt:configureTag $w $value} msg]} {
+                    if {$strictRestore} {error $msg;}
+                    addToStatus $msg;
                 }
             }
             T    {
@@ -7673,12 +8161,12 @@ proc hlt:restore {w save args} \
             }
             S   { 
                 if {$pass == 2} {
-                   if {[lsearch $all_tags $value] == -1} {
+                   if {[lsearch -exact $all_tags $value] == -1} {
                        lappend all_tags $value;
                    }
                    set pic_offset_at_spanstart($value) $pic_offset;
                    set tag($value) $this_pos;
-                   if {[lsearch $in_tag $value] == -1} {
+                   if {[lsearch -exact $in_tag $value] == -1} {
                      lappend in_tag $value
                    }
                  }
@@ -7692,60 +8180,36 @@ proc hlt:restore {w save args} \
                   $w tag add $value "$from + $startoffset char" "$this_pos + $pic_offset char";
                   #puts stderr "$w tag add $value $from $this_pos"
                   lremove in_tag $value;
-                     if {[string first "hyperref_" $value] == 0} {
-                           set word [string range $value 9 end];
-                           .t tag bind "hyperref_${word}" <Control-ButtonRelease-1> "followTarget $word";
-                           
-                    }
-                  
-                    if {[string first "target_" $value] == 0} {
-                           set word [string range $value 7 end];
-                           .t tag bind "hyperref_${word}" <Control-ButtonRelease-1> "followTarget $word";
-                           
-                    }
+                  hlt:bindHyperref $w $value;
                 }
                 
              }
            EI {
-
-              if {$pass == 2} {
-                  set fname "[randString].png";
-                  set data [base64::decode $value];
-                  if {!$inOverview} {     
-                    set image [image create photo -data $data];
-                    global image_filenames;
-                    global image_shrunk;
-                    global spectral_subfolder;
-                    set shrunk_image [image create photo]
-                    $shrunk_image copy $image -subsample 3 3 
-                    catch {file mkdir "[get_current_folder]/${spectral_subfolder}"}
-                    set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                    set image_shrunk($fname) $shrunk_image;
-                    set image_filenames($image) $fname
-                    $w image create [$w index "$this_pos + [expr $pic_offset] char"] -image $image;
-                    $image write $fname -format png;
-                     
-                   } else {
-                       if {[file exists $fname]} {
-                          global image_shrunk;
-                          $w image create $this_pos -image [set image_shrunk($fname)]
-                      }
+               if {$pass == 2 && !$inOverview} {
+                   set data [hlt:decodeEmbedded $value $strictRestore];
+                   set image [image create photo -data $data];
+                   set shrunk_image "";
+                   global image_filenames image_shrunk;
+                   try {
+                       set fname [hlt:writeEmbeddedFile png [$image data -format png]];
+                       set shrunk_image [image create photo];
+                       $shrunk_image copy $image -subsample 3 3;
+                       $w image create [$w index "$this_pos + $pic_offset char"] -image $image;
+                       set image_filenames($image) $fname;
+                       set image_shrunk($fname) $shrunk_image;
+                       incr pic_offset 1;
+                   } on error {message options} {
+                       if {$shrunk_image ne ""} {catch {image delete $shrunk_image};}
+                       catch {image delete $image};
+                       return -options $options $message;
                    }
-                    if {[file exists $fname]} {  
-                         incr pic_offset 1;
-                    }
-                 
                }
-
-
            }
 
            I {
                if {$pass == 2} {
                   set fname $value;
-                  if {$loadingFromFile} {
-                     set fname [absolutizeFileName $fname];
-                  }
+                  set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                   if {!$inOverview} {
                     if {[file exists $fname]} {  
                     set image [image create photo -file $fname];
@@ -7757,7 +8221,7 @@ proc hlt:restore {w save args} \
                     set image_filenames($image) $fname
                     $w image create [$w index "$this_pos + [expr $pic_offset] char"] -image $image;
                      } else {
-                         tk_messageBox -message "Referenced image $fname was not found!"
+                         if {$strictRestore} {error "Referenced image $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced image $fname was not found!";}
                      }
                    } else {
                        if {[file exists $fname]} {
@@ -7777,14 +8241,12 @@ proc hlt:restore {w save args} \
                   if {!$inOverview} {
                    
                       set fname $value;
-                      if {$loadingFromFile} {
-                          set fname [absolutizeFileName $fname];
-                      }
+                      set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore 1];
                       if {[file exists $fname] || [file exists "$fname.mp3"]} {
                           insertMediaFile $w [$w index "$this_pos + $pic_offset char"]  $fname;
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
                }
@@ -7794,15 +8256,13 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                  if {!$inOverview} {
                   set fname $value;
-                  if {$loadingFromFile} {
-                       set fname [absolutizeFileName $fname];
-                  }
+                  set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                    if {[file exists $fname]} {
                          insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname F;
 
                          incr pic_offset 1;
                     } else {
-                         tk_messageBox -message "Referenced file $fname was not found!"
+                         if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                     }
                 }
               }
@@ -7824,15 +8284,13 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                    set fname $value;
-                      if {$loadingFromFile} {
-                           set fname [absolutizeFileName $fname];
-                      }
+                      set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                       if {[file exists $fname]} {
                           insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname N;
 
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7842,9 +8300,7 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                    set fname [lindex $value 2];
-                      if {$loadingFromFile} {
-                           set fname [absolutizeFileName $fname];
-                      }
+                      set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                       if {[file exists $fname]} {
                           set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname C];
                           set comment_tags($btn) [lindex $value 0];
@@ -7852,7 +8308,7 @@ proc hlt:restore {w save args} \
 
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7862,16 +8318,14 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                    set fname [lindex $value 2];
-                      if {$loadingFromFile} {
-                           set fname [absolutizeFileName $fname];
-                      }
+                      set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                       if {[file exists $fname]} {
                           set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname G];
                           set global_generator_names($btn) [lindex $value 0];
                           set global_generator_tags($btn) [lindex $value 1];
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7881,9 +8335,7 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                    set fname [lindex $value 2];
-                      if {$loadingFromFile} {
-                           set fname [absolutizeFileName $fname];
-                      }
+                      set fname [hlt:resolveReference $fname $loadingFromFile $strictRestore];
                       if {[file exists $fname]} {
                           set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname V];
                           set global_verifier_names($btn) [lindex $value 0];
@@ -7891,7 +8343,7 @@ proc hlt:restore {w save args} \
 
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7900,15 +8352,13 @@ proc hlt:restore {w save args} \
                global spectral_subfolder;
                if {$pass == 2} {
                   if {!$inOverview} {
-                      set fname "[randString].txt";
-                      set data [base64::decode $value];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded $value $strictRestore];
+                      set fname [hlt:writeEmbeddedFile txt $data];
                       if {[file exists $fname]} {
                           insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname N;
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7917,10 +8367,8 @@ proc hlt:restore {w save args} \
                global spectral_subfolder;
                if {$pass == 2} {
                   if {!$inOverview} {
-                      set fname "[randString].txt";
-                      set data [base64::decode [lindex $value 2]];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded [lindex $value 2] $strictRestore];
+                      set fname [hlt:writeEmbeddedFile txt $data];
                       if {[file exists $fname]} {
                           
                           set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname C];
@@ -7929,7 +8377,7 @@ proc hlt:restore {w save args} \
                           
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7938,10 +8386,8 @@ proc hlt:restore {w save args} \
                global spectral_subfolder;
                if {$pass == 2} {
                   if {!$inOverview} {
-                      set fname "[randString].txt";
-                      set data [base64::decode [lindex $value 2]];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded [lindex $value 2] $strictRestore];
+                      set fname [hlt:writeEmbeddedFile txt $data];
                       if {[file exists $fname]} {
                           
                           set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname V];
@@ -7949,7 +8395,7 @@ proc hlt:restore {w save args} \
                           set global_verifier_tags($btn) [lindex $value 1];                          
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7958,19 +8404,17 @@ proc hlt:restore {w save args} \
                global spectral_subfolder;
                if {$pass == 2} {
                   if {!$inOverview} {
-                      set fname "[randString].txt";
-                      set data [base64::decode [lindex $value 2]];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded [lindex $value 2] $strictRestore];
+                      set fname [hlt:writeEmbeddedFile txt $data];
                       if {[file exists $fname]} {
                           
-                          set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname C];
+                          set btn [insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname G];
                           set global_generator_names($btn) [lindex $value 0];
                           set global_generator_tags($btn) [lindex $value 1];
                           
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7980,15 +8424,13 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                       set ext [lindex $value 1];
-                      set fname "[randString].${ext}";
-                      set data [base64::decode [lindex $value 2]];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded [lindex $value 2] $strictRestore];
+                      set fname [hlt:writeEmbeddedFile $ext $data];
                       if {[file exists $fname]} {
                           insertMediaFile $w [$w index "$this_pos + $pic_offset char"]  $fname;
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
@@ -7999,20 +8441,20 @@ proc hlt:restore {w save args} \
                if {$pass == 2} {
                   if {!$inOverview} {
                       set ext [lindex $value 1];
-                      set fname "[randString].${ext}";
-                      set data [base64::decode [lindex $value 2]];
-                      set fname "[get_current_folder]/${spectral_subfolder}/$fname";
-                      write_to_file $fname $data;
+                      set data [hlt:decodeEmbedded [lindex $value 2] $strictRestore];
+                      set fname [hlt:writeEmbeddedFile $ext $data];
                       if {[file exists $fname]} {
                           insertGeneralFile $w [$w index "$this_pos + $pic_offset char"]  $fname [lindex $value 0];
                           incr pic_offset 1;
                       } else {
-                          tk_messageBox -message "Referenced file $fname was not found!"
+                          if {$strictRestore} {error "Referenced file $fname was not found; original companion preserved.";} else {tk_messageBox -message "Referenced file $fname was not found!";}
                       }
                   }
               }
            }
-           
+           default {
+               if {$strictRestore} {error "Unsupported HLT token: $key; original companion preserved.";}
+           }
         }
       }
     if {$pass == 2} {
@@ -8022,18 +8464,20 @@ proc hlt:restore {w save args} \
           set startoffset 0;
           catch { set startoffset $pic_offset_at_spanstart($atag); }
           $w tag add $atag "$from + $startoffset char" "$this_pos + $pic_offset char";
+          hlt:bindHyperref $w $atag;
           #puts stderr "$w tag add $value $from $this_pos"
         }
      }
     }
-       ::safe::interpDelete $slave;
-    } msg]} {
-    
-        addToStatus "$msg : malicious/corrupt content detected" ;
-    };
-
-    set update_frozen 0;
-    update;
+    } msg options]} {
+        set restoreError 1;
+        catch {addToStatus "$msg : incomplete/corrupt content detected";};
+    } else {set restoreError 0;}
+    if {"clipboardInsert" ni $args} {
+        set update_frozen 0;
+        update;
+    }
+    if {$restoreError && $strictRestore} {return -options $options $msg;}
 
 }
 
@@ -8042,9 +8486,18 @@ proc hlt:restore {w save args} \
 
 array set jmtags  {};
 proc html_preproc {txt} {
-    regsub -all {<} $txt {\&lt;} txt
-    regsub -all {>} $txt {\&gt;} txt
-    return $txt;
+    # Source text is not HTML. One simultaneous map prevents a literal
+    # source sequence "&lt;" from being interpreted as an entity.
+    if {[string first \x00 $txt]>=0} {error "NUL cannot be projected into HTML text without loss."}
+    return [string map [list & {&amp;} < {&lt;} > {&gt;} "\r" {&#13;}] $txt]
+}
+proc spectral_html_className {tag} {
+    # Keep ordinary legacy CSS names where safe. Reserve the encoding
+    # prefix, and hex-encode every other UTF-8 name injectively. No
+    # #->c collisions, quoting boundary or selector interpretation.
+    if {[regexp {\A[A-Za-z_][A-Za-z0-9_-]*\Z} $tag] &&
+        ![string match spectral_cls_* $tag]} {return $tag}
+    return "spectral_cls_[binary encode hex [encoding convertto utf-8 $tag]]"
 }
 
 proc tagstack_preproc {tags} {
@@ -8154,44 +8607,407 @@ proc saveWalkthroughZip {} {
     addToStatus $msg;
 }
 
+# Distinct context encoders. Never concatenate user data into an
+# attribute delimiter, JavaScript program or URL scheme.
+proc spectral_html_attr {value} {
+    if {[string first \x00 $value]>=0} {error "NUL is not a portable HTML attribute."}
+    return [string map [list & {&amp;} < {&lt;} > {&gt;} \" {&quot;} ' {&#39;} "\r" {&#13;} "\n" {&#10;} "\t" {&#9;}] $value]
+}
+proc spectral_html_jsString {value} {
+    set out ""
+    foreach ch [split $value ""] {
+        scan $ch %c cp
+        if {$cp<32 || $cp==127 || $cp in {34 38 39 60 62 92 8232 8233}} {
+            append out [format {\u%04x} $cp]
+        } else {append out $ch}
+    }
+    return [format {"%s"} $out]
+}
+proc spectral_html_anchorId {name} {
+    if {[regexp {\A[A-Za-z_][A-Za-z0-9_-]*\Z} $name] &&
+        $name ni {editor vimCodeElement notes content myarea body1} &&
+        ![string match spectral_* $name] && ![string match img_* $name] &&
+        ![string match media_* $name] && ![string match line_* $name]} {return $name}
+    return "spectral_anchor_[binary encode hex [encoding convertto utf-8 $name]]"
+}
+proc spectral_html_urlPath {part} {
+    set out ""
+    binary scan [encoding convertto utf-8 $part] cu* bytes
+    foreach byte $bytes {
+        if {($byte>=65 && $byte<=90) || ($byte>=97 && $byte<=122) ||
+            ($byte>=48 && $byte<=57) || $byte in {45 46 47 95 126}} {
+            append out [format %c $byte]
+        } else {append out [format %%%02X $byte]}
+    }
+    return $out
+}
+proc spectral_html_localURL {path} {
+    if {$path eq "" || [string length $path]>4096 || [regexp {[\x00-\x1f\x7f]} $path]} {return ""}
+    # Local references, not remote schemes/UNC. Preserve drive paths,
+    # and prevent a relative name from being parsed as a URL scheme.
+    if {[string first "//" $path]==0 || [string first "\\\\" $path]==0} {return ""}
+    if {[regexp {\A([A-Za-z]):[\\/](.*)\Z} $path -> drive tail]} {
+        return "file:///${drive}:/[spectral_html_urlPath [string map [list \\ /] $tail]]"
+    }
+    if {$::tcl_platform(platform) eq "windows"} {
+        if {[string index $path 0] eq "\\"} {return ""}
+        set path [string map [list \\ /] $path]
+    }
+    if {[string first "//" $path]==0 || [string first ":" $path]>=0} {return ""}
+    if {[string index $path 0] eq "/"} {return "file://[spectral_html_urlPath $path]"}
+    return "./[spectral_html_urlPath $path]"
+}
+proc spectral_html_safeLink {value} {
+    if {[string length $value]>8192 ||
+        [regexp {[\x00-\x20\x7f\"'<>\\]} $value] ||
+        ![regexp -nocase {\Ahttps?://[^/?#@]+(?:[/?#].*)?\Z} $value]} {return ""}
+    return $value
+}
+proc spectral_html_sameDocument {fname current} {
+    if {$fname eq $current && $current ne ""} {return 1}
+    if {$current eq "" || [catch {set c [file normalize $current]}]} {return 0}
+    if {![catch {set f [file normalize $fname]}] && $f eq $c} {return 1}
+    if {[file pathtype $fname] eq "relative" &&
+        ![catch {set f [file normalize [file join [file dirname $c] $fname]]}] && $f eq $c} {return 1}
+    return 0
+}
+proc spectral_html_navKind {tag} {
+    if {$tag eq "link"} {return link}
+    if {[string first "target_" $tag]==0} {return target}
+    if {[string first "hyperref_" $tag]==0} {return hyperref}
+    return ""
+}
+proc spectral_html_lineNumber {word} {
+    if {[regexp {\Aline_[^_]+_([1-9][0-9]{0,8})\Z} $word -> number]} {return $number}
+    return ""
+}
+# First pass binds each actual navigation range and link text. No raw
+# token is given to a URL parser as a script or used to guess a target.
+proc spectral_html_navPlan {save current walkthrough} {
+    global external_hyperrefs
+    if {[llength $save]%3} {error "Incomplete HTML export record list."}
+    set items {};set starts {};set stops {};set active {};set counts {};set serial 0;set ordinal 0;set lines 1
+    foreach {key value index} $save {
+        incr ordinal
+        if {$key eq "tagon"} {
+            set kind [spectral_html_navKind $value]
+            if {$kind eq ""} continue
+            if {[dict exists $active $value] || [dict size $active]>=256} {
+                error "Invalid or excessive overlapping navigation range."
+            }
+            set id [incr serial]
+            set word ""
+            if {$kind eq "target"} {set word [string range $value 7 end];dict incr counts $word}
+            if {$kind eq "hyperref"} {set word [string range $value 9 end]}
+            dict set items $id [dict create kind $kind tag $value word $word text "" hasText 0 media 0 tooLong 0]
+            dict set active $value $id
+            dict set starts $ordinal $id
+        } elseif {$key eq "tagoff" && [spectral_html_navKind $value] ne ""} {
+            if {![dict exists $active $value]} {error "Unmatched HTML navigation tag end."}
+            dict set stops $ordinal [dict get $active $value]
+            dict unset active $value
+        } elseif {$key eq "text"} {
+            incr lines [regexp -all {\n} $value]
+            if {$value ne ""} {
+                dict for {tag id} $active {
+                    dict set items $id hasText 1
+                    if {[dict get $items $id kind] eq "link" && ![dict get $items $id tooLong]} {
+                        set prefix [dict get $items $id text]
+                        if {[string length $prefix]+[string length $value]>8192} {
+                            dict set items $id tooLong 1
+                            dict set items $id text ""
+                        } else {
+                            dict set items $id text "$prefix$value"
+                        }
+                    }
+                }
+            }
+        } elseif {$key in {image window}} {
+            dict for {tag id} $active {dict set items $id media 1}
+        }
+    }
+    set embedded {};set localLines 0
+    dict for {id spec} $items {
+        set kind [dict get $spec kind]
+        set word [dict get $spec word]
+        set state ""
+        set href "";set action "";set go "";set key ""
+        if {$kind eq "target"} {
+            if {$word eq ""} {set state empty-target
+            } elseif {[string length $word]>1024 || [string first \x00 $word]>=0} {set state invalid-target
+            } elseif {[dict get $counts $word]>1} {set state ambiguous-target
+            } else {set go [spectral_html_anchorId $word]}
+        } elseif {$kind eq "link"} {
+            if {[dict get $spec media]} {
+                set state rich-link
+            } elseif {[dict get $spec tooLong]} {
+                set state unsafe-url
+            } else {
+                set href [spectral_html_safeLink [dict get $spec text]]
+                if {$href eq ""} {set state unsafe-url}
+            }
+        } else {
+            set line [spectral_html_lineNumber $word]
+            if {$word eq "" || [string length $word]>1024 || [string first \x00 $word]>=0 || ([string match line_* $word] && $line eq "")} {
+                set state invalid-reference
+            } else {
+                set local [expr {![info exists external_hyperrefs($word)] ||
+                    [spectral_html_sameDocument $external_hyperrefs($word) $current]}]
+                if {$local} {
+                    if {$line ne ""} {
+                        if {$line>$lines} {set state missing-line
+                        } else {set go "spectral_line_$line";set localLines 1}
+                    } elseif {![dict exists $counts $word]} {
+                        set state missing-target
+                    } elseif {[dict get $counts $word]!=1} {
+                        set state ambiguous-target
+                    } else {set go [spectral_html_anchorId $word]}
+                    if {$state eq ""} {set action select;set href "#$go"}
+                } else {
+                    set fname $external_hyperrefs($word)
+                    if {$line ne ""} {
+                        set key $fname;set go $line;set action grep
+                        set href [spectral_html_localURL $key]
+                        if {$href ne ""} {append href "#$line"}
+                    } else {
+                        set key "$fname.html";set go [spectral_html_anchorId $word];set action walkthrough
+                        set href [spectral_html_localURL $key]
+                        if {$href ne ""} {append href "#$go"}
+                    }
+                    if {$href eq ""} {set state unsafe-path;set action ""}
+                    if {$state eq "" && $walkthrough} {
+                        dict set embedded $key 1
+                    } else {set action ""}
+                }
+            }
+        }
+        dict set spec state $state
+        dict set spec href $href
+        dict set spec action $action
+        dict set spec go $go
+        dict set spec key $key
+        dict unset spec text
+        dict set items $id $spec
+    }
+    return [dict create items $items starts $starts stops $stops embedded [dict keys $embedded] localLines $localLines lines $lines]
+}
+proc spectral_html_navTargetOpen {spec id emittedVar} {
+    upvar 1 $emittedVar emitted
+    set class [spectral_html_className [dict get $spec tag]]
+    set open "<span class=\"$class\""
+    set state [dict get $spec state]
+    if {$state ne ""} {
+        append open " data-spectral-nav-state=\"$state\" title=\"Ambiguous or invalid target; navigation disabled\""
+    } else {
+        set go [dict get $spec go]
+        append open " data-spectral-target-id=\"$go\""
+        if {![dict exists $emitted $id]} {
+            append open " id=\"$go\""
+            dict set emitted $id 1
+        }
+    }
+    append open ">"
+    return $open
+}
+proc spectral_html_navWrap {value active plan emittedVar} {
+    upvar 1 $emittedVar emitted
+    set pre "";set suffix "";set links {}
+    foreach id $active {
+        set spec [dict get $plan items $id]
+        if {[dict get $spec kind] eq "target"} {
+            append pre [spectral_html_navTargetOpen $spec $id emitted]
+            set suffix "</span>$suffix"
+        } else {lappend links $id}
+    }
+    if {[llength $links]>1} {
+        set classes [list link-style]
+        foreach id $links {lappend classes [spectral_html_className [dict get $plan items $id tag]]}
+        append pre "<span class=\"[join $classes { }]\" data-spectral-nav-state=\"overlap\" title=\"Overlapping links; navigation disabled for this text\">"
+        set suffix "</span>$suffix"
+    } elseif {[llength $links]==1} {
+        set spec [dict get $plan items [lindex $links 0]]
+        set class "link-style [spectral_html_className [dict get $spec tag]]"
+        set state [dict get $spec state]
+        if {$state ne ""} {
+            append pre "<span class=\"$class\" data-spectral-nav-state=\"$state\" title=\"Navigation unavailable; literal source preserved\">"
+            set suffix "</span>$suffix"
+        } else {
+            append pre "<a class=\"$class\" href=\"[spectral_html_attr [dict get $spec href]]\""
+            set action [dict get $spec action]
+            if {$action ne ""} {
+                append pre " data-spectral-action=\"$action\" data-spectral-go=\"[spectral_html_attr [dict get $spec go]]\""
+                if {$action in {walkthrough grep}} {
+                    append pre " data-spectral-key=\"[spectral_html_attr [dict get $spec key]]\""
+                }
+                append pre " onclick=\"return spectralNavigation(this);\""
+            }
+            append pre ">"
+            set suffix "</a>$suffix"
+        }
+    }
+    return "$pre[html_preproc $value]$suffix"
+}
+proc spectral_html_navLineOpen {line emittedVar} {
+    upvar 1 $emittedVar emitted
+    set id "spectral_line_$line"
+    set out "<span data-spectral-line-id=\"$id\""
+    if {![dict exists $emitted $line]} {append out " id=\"$id\"";dict set emitted $line 1}
+    append out ">"
+    return $out
+}
+proc spectral_html_navText {value active plan emittedVar lineVar lineEmittedVar} {
+    upvar 1 $emittedVar emitted $lineVar line $lineEmittedVar lineEmitted
+    if {![dict get $plan localLines]} {return [spectral_html_navWrap $value $active $plan emitted]}
+    set parts [split $value "\n"]
+    set out "";set n [llength $parts]
+    for {set i 0} {$i<$n} {incr i} {
+        set text [lindex $parts $i]
+        set newline [expr {$i<$n-1}]
+        if {$newline} {append text "\n"}
+        if {$text ne ""} {
+            append out [spectral_html_navLineOpen $line lineEmitted]
+            append out [spectral_html_navWrap $text $active $plan emitted] "</span>"
+        }
+        if {$newline} {incr line}
+    }
+    return $out
+}
+
+# Media export consumes explicit local regular-file snapshots. Safe
+# content-keyed paths avoid scripting basenames or overwriting files.
+proc spectral_html_assetType {path} {
+    switch -- [string tolower [file extension $path]] {
+        .png {return {image image/png png}}
+        .jpg - .jpeg {return {image image/jpeg jpg}}
+        .gif {return {image image/gif gif}}
+        .webp {return {image image/webp webp}}
+        .bmp {return {image image/bmp bmp}}
+        .mp3 {return {audio audio/mpeg mp3}}
+        .wav {return {audio audio/wav wav}}
+        .flac {return {audio audio/flac flac}}
+        .m4a {return {audio audio/mp4 m4a}}
+        .aac {return {audio audio/aac aac}}
+        .oga {return {audio audio/ogg oga}}
+        .mp4 {return {video video/mp4 mp4}}
+        .webm {return {video video/webm webm}}
+        .ogv - .ogg {return {video video/ogg ogv}}
+        default {return {download application/octet-stream bin}}
+    }
+}
+proc spectral_html_rasterType {bytes} {
+    set magic [binary encode hex [string range $bytes 0 11]]
+    if {[string match 89504e470d0a1a0a* $magic]} {return {image image/png png}}
+    if {[string match ffd8ff* $magic]} {return {image image/jpeg jpg}}
+    if {[string match 474946383761* $magic] || [string match 474946383961* $magic]} {return {image image/gif gif}}
+    if {[string match 424d* $magic]} {return {image image/bmp bmp}}
+    if {[regexp {^52494646[0-9a-f]{8}57454250$} $magic]} {return {image image/webp webp}}
+    return ""
+}
+proc spectral_html_assetBytes {path} {
+    return [dict get [::spectral_tk_source_guard::rawSnapshot $path 0 $::spectral_tk_source_guard::MAX_HLT_BYTES] bytes]
+}
+proc spectral_html_assetKey {bytes} {
+    # CRC/length are a filename hint, not equality authority.
+    return "[format %08x [expr {[zlib crc32 $bytes]&0xffffffff}]]_[string length $bytes]"
+}
+proc spectral_html_assetId {bytes kind countsVar} {
+    upvar 1 $countsVar counts
+    set key "${kind}_[spectral_html_assetKey $bytes]"
+    dict incr counts $key
+    return "spectral_${key}_[dict get $counts $key]"
+}
+proc spectral_html_encodeBytes {bytes} {
+    return [string map [list "\r" "" "\n" "" "\t" "" " " ""] [base64::encode $bytes]]
+}
+proc spectral_html_copyAsset {folder bytes ext absolutePath} {
+    if {![regexp {\A[a-z0-9]{1,8}\Z} $ext]} {error "Unsupported generated asset extension."}
+    set folder [file normalize $folder]
+    set stem "spectral_asset_[spectral_html_assetKey $bytes]"
+    set limit $::spectral_tk_source_guard::MAX_HLT_BYTES
+    for {set i 0} {$i<64} {incr i} {
+        set suffix [expr {$i ? "_$i" : ""}]
+        set name "$stem$suffix.$ext"
+        set path [file join $folder $name]
+        if {[catch {set proof [::spectral_tk_source_guard::rawSnapshot $path 1 $limit]}]} continue
+        if {[dict get $proof exists]} {
+            # Reuse only exact identical bytes; different content
+            # (including a digest collision) is never replaced.
+            if {[dict get $proof bytes] ne $bytes} continue
+        } else {
+            ::spectral_tk_source_guard::replaceRaw $proof $bytes $limit
+        }
+        if {$absolutePath} {return [spectral_html_localURL $path]}
+        return "./$name"
+    }
+    error "Could not choose a distinct verified local asset file."
+}
+proc spectral_html_assetURL {folder bytes mime ext embedded absolutePath} {
+    if {$embedded} {return "data:$mime;base64,[spectral_html_encodeBytes $bytes]"}
+    return [spectral_html_copyAsset $folder $bytes $ext $absolutePath]
+}
+proc spectral_html_atomAttrs {id label} {
+    return "id=\"$id\" contenteditable=\"false\" data-spectral-label=\"[spectral_html_attr $label]\" aria-label=\"[spectral_html_attr $label]\" title=\"[spectral_html_attr $label]\""
+}
+proc spectral_html_mediaAtom {id label path bytes folder embedded absolutePath {inline 0}} {
+    lassign [spectral_html_assetType $path] kind mime ext
+    set raster [spectral_html_rasterType $bytes]
+    if {$raster ne "" && ($inline || $kind eq "image" || $kind eq "download")} {
+        lassign $raster kind mime ext
+    } elseif {$kind eq "image" || $inline} {
+        # Invalid/unrecognized raster remains an exact inert download,
+        # rather than a broken image or an active SVG document.
+        lassign {download application/octet-stream bin} kind mime ext
+    }
+    set src [spectral_html_assetURL $folder $bytes $mime $ext $embedded $absolutePath]
+    set attrs [spectral_html_atomAttrs $id $label]
+    if {$inline && $kind eq "image"} {
+        return "<img $attrs src=\"[spectral_html_attr $src]\" alt=\"[spectral_html_attr $label]\">"
+    }
+    return "<button type=\"button\" class=\"spectral-attachment\" $attrs data-spectral-kind=\"$kind\" data-spectral-src=\"[spectral_html_attr $src]\" data-spectral-name=\"[spectral_html_attr [file tail $path]]\" onclick=\"return spectralAttachment(this);\"></button>"
+}
+proc spectral_html_noteAtom {id label path bytes format selectClass folder embedded absolutePath} {
+    set attrs [spectral_html_atomAttrs $id $label]
+    # The legacy viewer and active web note recognizer share base64
+    # data-message; no executable payload inside the onclick program.
+    if {$embedded} {
+        return "<button type=\"button\" class=\"note-button\" $attrs data-message=\"[spectral_html_encodeBytes $bytes]\" data-spectral-format=\"$format\" data-spectral-select=\"$selectClass\" onclick=\"return spectralNote(this);\"></button>"
+    }
+    # External note files are exact inert downloads. Do not give an
+    # untrusted copied HTML note an executable .html path; retain its
+    # original filename as the explicit suggested download name.
+    set url [spectral_html_copyAsset $folder $bytes bin $absolutePath]
+    return "<a class=\"spectral-attachment\" $attrs href=\"[spectral_html_attr $url]\" download=\"[spectral_html_attr [file tail $path]]\"></a>"
+}
+
 proc text:toHtmlGeneral {save folder file absolute_image_path commentable withMediaIndex embeddable walkthrough} {
     global embedNotes;
     global default_font;
     global default_background;
     global default_foreground;
+    set safe_default_background [spectral_html_cssColor $default_background]
+    set safe_default_foreground [spectral_html_cssColor $default_foreground]
+    if {$safe_default_background eq ""} {set safe_default_background white}
+    if {$safe_default_foreground eq ""} {set safe_default_foreground black}
     global doExportButtonsToHtml;
     global external_hyperrefs;
-    array set external_filenames {};
-    set js_externalFiles "\nvar externalContent = {};\n"
+    set current_filename [get_current_filename]
+    set navPlan [spectral_html_navPlan $save $current_filename $walkthrough]
+    set js_externalFiles "\nvar externalContent = Object.create(null);\n"
     if {$walkthrough} {
-        foreach {tag fname} [array get external_hyperrefs] {
-	   if {[string first "line_" $tag] == 0 } {
-               set external_filenames($fname) "";
-	   } else {
-	     set external_filenames($fname) ".html";
-	   }
+        foreach key [dict get $navPlan embedded] {
+            # Known local path from the navigation record, not a Tcl
+            # open pipeline. Do not read unrelated metadata entries.
+            set path [file normalize $key]
+            if {![file isfile $path]} {
+                addToStatus "Referenced walkthrough file unavailable: $key"
+                tk_messageBox -message "A referenced walkthrough file is missing. Export its source first."
+                return ""
+            }
+            set extcontent [base64::encode [read_file_contents $path]]
+            append js_externalFiles "externalContent\[[spectral_html_jsString $key]\] = [spectral_html_jsString $extcontent];\n"
         }
-        set error 0;
-        foreach {fname extn} [array get external_filenames] {
-                if {![file exists "${fname}${extn}"]} {
-                    addToStatus "ERROR : ${fname}${extn} does not exist"; 
-                    set error 1;
-                } 
-            
-        }
-        if {$error} {
-            tk_messageBox -message "Some hyperlinked files don't have htmls saved. See status bar for details"
-            return "";
-        }
-        foreach {fname extn} [array get external_filenames] {
-                set extcontent [base64::encode [read_file_contents "${fname}${extn}"]];
-                append js_externalFiles "externalContent\[\"$fname${extn}\"\] = `$extcontent`;\n";
-
-        }
-        append js_externalFiles "\n";
-        
     }
-  
+
     set imageloaders {};
     set out "";
     if {$folder == ""} {
@@ -8419,21 +9235,14 @@ function loadComments()
     }
    
 }
-function popup(txt, popupid)
-{
-  var generator=window.open('',popupid,',resizable=false,height=800,width=1000,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: $default_background ;  color: $default_foreground; }"); 
-  doc.write("\ntextarea {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-
-  doc.write("<body><textarea id=myarea>");
-  doc.write("</textarea></body></html>");
-  generator.focus();
-  doc.getElementById('myarea').value = txt;
-  doc.close();
+function popup(txt,popupid,bytes) {
+    var generator=spectralPreviewWindow();
+    if(!generator) return;
+    var doc=generator.document;
+    spectralOriginalDownload(doc,bytes,"spectral-note.txt");
+    var area=doc.createElement("textarea");area.readOnly=true;area.value=txt;
+    area.style.width="98%";area.style.height="85vh";
+    doc.body.appendChild(area);generator.focus();
 }
 function escapeHtml(text) {
     var map = {
@@ -8449,212 +9258,233 @@ function escapeHtml(text) {
     });
 }
 
-function popupWithLineNumber(txt, popupid,linenum)
+function popupWithLineNumber(txt, popupid, linenum)
 {
-    var generator=window.open('',popupid,',resizable=false,height=800,width=1200,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head><");
-  doc.write("script>");
-  doc.write("\nfunction selectText(containerid) {");
-  doc.write("\n    if (document.selection) { // IE");
-  doc.write("\n        var range = document.body.createTextRange();");
-  doc.write("\n        element = document.getElementById(containerid);");
-  doc.write("\n        if(element != null)");
-  doc.write("\n        {");
-  doc.write("\n            range.moveToElementText(element);");
-  doc.write("\n            range.select();");
-  doc.write("\n            element.scrollIntoView();");
-  doc.write("\n            setTimeout(function() {");
-  doc.write("\n                    element.scrollIntoView({ behavior: \"smooth\" });");
-  doc.write("\n                }, 1000);");
-  doc.write("\n        }");
-  doc.write("\n    } else if (window.getSelection) {");
-  doc.write("\n        var range = document.createRange();");
-  doc.write("\n        element = document.getElementById(containerid);");
-  doc.write("\n        if (element != null)");
-  doc.write("\n        {");
-  doc.write("\n            range.selectNode(element);");
-  doc.write("\n            window.getSelection().removeAllRanges();");
-  doc.write("\n            window.getSelection().addRange(range);");
-  doc.write("\n            element.scrollIntoView();");
-  doc.write("\n            setTimeout(function() {");
-  doc.write("\n                    element.scrollIntoView({ behavior: \"smooth\" });");
-  doc.write("\n                }, 1000);");
-  doc.write("\n            ");
-  doc.write("\n        }");
-  doc.write("\n    }");
-  doc.write("\n}");
-  doc.write("\nsetTimeout(function() {selectText(\"line_"+linenum+"\")},1000);");
-  doc.write("</");
-  doc.write("script>\n");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\ntextarea {width: 100%;  height: 100%; }"); 
-  doc.write("\npre {  font-family: monospace; font-size: 10pt;  display: inline; margin: 0;  white-space: pre-wrap;    white-space: -moz-pre-wrap;   white-space: -pre-wrap;       white-space: -o-pre-wrap;     word-wrap: break-word;       }");
-  doc.write("\n</style></head>");
-  doc.write("<body id=myarea>");
-  doc.write("</body></html>");
-  generator.focus();
-  
-  const lines = txt.split(/\n/); 
-  // Iterate through the pieces (lines)
-  bodyHtml="";
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (i > 0) bodyHtml+="</pre></span>";
-    bodyHtml+="<span id=\"line_"+(i+1) +"\"><pre>"+escapeHtml(line)+"\n";
-  }
-  if(lines.length > 0) bodyHtml+="</pre>";
-  doc.getElementById('myarea').innerHTML = bodyHtml;
-  
-  var s = doc.getElementsByTagName('script');
-  generator.eval(s[0].text);
-  
-  doc.close();
+    if (!Number.isInteger(linenum) || linenum < 1 || linenum > 999999999) return;
+    var generator = window.open('', '_blank', 'resizable=yes,height=800,width=1200');
+    if (!generator) return;
+    var doc = generator.document;
+    doc.open();
+    doc.write("<html><head><meta charset='utf-8'><style>body{font-family:monospace}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body></body></html>");
+    doc.close();
+    var pre = doc.createElement('pre');
+    var lines = txt.split("\n");
+    for (var i=0;i<lines.length;i++) {
+        var line = doc.createElement('span');
+        line.id = "line_" + (i+1);
+        line.textContent = lines[i] + (i+1<lines.length ? "\n" : "");
+        pre.appendChild(line);
+    }
+    doc.body.appendChild(pre);
+    var target = doc.getElementById("line_" + linenum);
+    if (target) {var range=doc.createRange();range.selectNodeContents(target);generator.getSelection().removeAllRanges();generator.getSelection().addRange(range);target.scrollIntoView();}
+    generator.focus();
 }
 
-
-function popupTsv(txt, popupid)
-{
-    var generator = window.open(
-        '',
-        popupid,
-        'resizable=false,height=800,width=1000,titlebar=0,toolbar=0'
-    );
-
-    var doc = generator.document;
-
-    doc.write("<html><head>");
-    doc.write("<style type=\"text/css\">");
-    doc.write("\nbody { background-color: white; color: black; }");
-    doc.write("\ntable, th, td { border: 1px solid white; border-collapse: collapse; font-family: 'Lucida Console', 'Courier New', monospace; font-size: 10px; }");
-    doc.write("\nth, td { background-color: #96D4D4; }");
-    doc.write("</style></head>");
-    doc.write("<body id='body1'>");
-    doc.write("</body></html>");
-
-    generator.focus();
-
-    var table = doc.createElement('TABLE');
-    var tbody = doc.createElement('TBODY');
-
-    table.appendChild(tbody);
-
-    var lines = txt.split("\n");
-
-    for (var i = 0; i < lines.length; i++) {
-        var l = lines[i];
-
-        if (!l) continue;
-
-        var fields = l.split("\t");
-        var tr = doc.createElement('TR');
-
-        for (var j = 0; j < fields.length; j++) {
-            var f = fields[j];
-            var td = doc.createElement('TD');
-
-            if (f[0] === ' ') {
-                f = f.substr(1);
-            }
-
-            if (f.substr(-1) === '\n' || f.substr(-1) === '\r') {
-                f = f.substr(0, f.length - 1);
-            }
-
-            if (f.substr(-1) === '\n' || f.substr(-1) === '\r') {
-                f = f.substr(0, f.length - 1);
-            }
-
-            if (f.substr(-1) === '"') {
-                f = f.substr(0, f.length - 1);
-            }
-
-            td.innerHTML = f;
-            tr.appendChild(td);
+function spectralBase64Bytes(encoded) {
+    if (typeof encoded !== "string" || encoded.length > 100000000) throw new Error("Unsupported embedded asset size");
+    var compact=encoded.replace(/[\t\r\n ]/g,"");
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact)) throw new Error("Invalid embedded data");
+    var binary=atob(compact);
+    if (btoa(binary)!==compact) throw new Error("Noncanonical embedded data");
+    var bytes=new Uint8Array(binary.length);
+    for(var i=0;i<binary.length;i++) bytes[i]=binary.charCodeAt(i);
+    return bytes;
+}
+function spectralUtf8(bytes) {
+    if (typeof TextDecoder !== "undefined") return new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes);
+    var escaped="";
+    for(var i=0;i<bytes.length;i++) escaped+="%"+("0"+bytes[i].toString(16)).slice(-2);
+    return decodeURIComponent(escaped);
+}
+function spectralPreviewWindow(allowLocal=false) {
+    var generator=window.open('','_blank','resizable=yes,height=800,width=1200');
+    if(!generator) return null;
+    var doc=generator.document;
+    doc.open();
+    var mediaPolicy=allowLocal?"data: file:":"data:";
+    doc.write("<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src "+mediaPolicy+"; media-src "+mediaPolicy+"; base-uri 'none'; form-action 'none'\"><style>body{font-family:system-ui;color:black;background:white;margin:1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse}td,th{border:1px solid #c8c8c8;padding:.25em;white-space:pre-wrap}.preview-attachment{color:#075985;border:1px solid #c8c8c8;padding:.1em}.preview-notice{background:#fff5d6;padding:.5em}</style></head><body></body></html>");
+    doc.close();
+    try {generator.opener=null;} catch (_) {}
+    return generator;
+}
+function spectralOriginalDownload(doc,bytes,name) {
+    if(!bytes) return;
+    var a=doc.createElement("a");
+    var url=URL.createObjectURL(new Blob([bytes],{type:"application/octet-stream"}));
+    a.href=url;a.download=name||"spectral-original.bin";a.textContent="Download exact original";
+    doc.body.appendChild(a);
+    a.addEventListener("click",function(){setTimeout(function(){URL.revokeObjectURL(url);},60000);},{once:true});
+    if(doc.defaultView) doc.defaultView.addEventListener("pagehide",function(){URL.revokeObjectURL(url);},{once:true});
+    setTimeout(function(){URL.revokeObjectURL(url);},1800000);
+}
+function popupTsv(txt,popupid,bytes) {
+    var generator=spectralPreviewWindow();
+    if(!generator) return;
+    var doc=generator.document;
+    spectralOriginalDownload(doc,bytes,"spectral-note.tsv");
+    var table=doc.createElement("table");
+    var tbody=doc.createElement("tbody");table.appendChild(tbody);
+    var lines=txt.split(/\r\n|\r|\n/);
+    for(var i=0;i<lines.length;i++) {
+        var tr=doc.createElement("tr");
+        var fields=lines[i].split("\t");
+        for(var j=0;j<fields.length;j++) {
+            var td=doc.createElement("td");
+            td.textContent=fields[j];tr.appendChild(td);
         }
-
         tbody.appendChild(tr);
     }
-
-    doc.getElementById('body1').appendChild(table);
-    doc.close();
+    doc.body.appendChild(table);
 }
 
-function popupHtml (txt, popupid)
-{
-  var generator=window.open('',popupid,',resizable=false,height=800,width=1200,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\ntextarea {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-  doc.write("<body id=myarea>");
-  doc.write("</body></html>");
-  generator.focus();
-  doc.getElementById('myarea').innerHTML = txt;
-  
-  var s = doc.getElementsByTagName('Script');
-  generator.eval(s[0].text);
-  generator.eval(s[1].text);
-  
-  doc.close();
+function spectralInlineMediaURL(src,kind) {
+    if(typeof src!=="string" || src.length>100000000) return false;
+    var mimePatterns={
+        image:/^data:image\/(?:png|jpeg|gif|webp|bmp);base64,/,
+        audio:/^data:audio\/(?:mpeg|wav|flac|mp4|aac|ogg);base64,/,
+        video:/^data:video\/(?:mp4|webm|ogg);base64,/,
+        download:/^data:application\/octet-stream;base64,/
+    };
+    return Object.prototype.hasOwnProperty.call(mimePatterns,kind) &&
+        mimePatterns[kind].test(src) && /^[A-Za-z0-9+/]*={0,2}$/.test(src.slice(src.indexOf(",")+1));
 }
-
-function popupHtmlAndGotoTag (txt, popupid, tag)
-{
-  var generator=window.open('',popupid,',resizable=false,height=800,width=1200,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\ntextarea {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-  doc.write("<body id=myarea>");
-  
-  doc.write("</html>");
-  generator.focus();
-  doc.getElementById('myarea').innerHTML = txt;
-  
-  var s = doc.getElementsByTagName('Script');
-  
-  generator.eval(s[0].text);
-  generator.eval(s[1].text+";selectText(\""+tag +"\");");
-
-  
-  doc.close();
+function spectralLocalAssetURL(src) {
+    // Only generated relative asset names or explicit local file URLs.
+    // No URL schemes from an imported data attribute are executable.
+    return typeof src==="string" && src.length<=8192 &&
+        (/^\.\/spectral_asset_[a-f0-9]+_[0-9]+(?:_[0-9]+)?\.[a-z0-9]{1,8}$/.test(src) ||
+         /^file:\/\/\/(?:[A-Za-z0-9_.~%/:-]*\/)?spectral_asset_[a-f0-9]+_[0-9]+(?:_[0-9]+)?\.[a-z0-9]{1,8}$/.test(src));
 }
-
-function showWalkthroughContent(tag, fname) 
-{
-    var content = Base64.decode(externalContent[fname]);
-    popupHtmlAndGotoTag(content,fname,tag);
+function spectralStylePreview(dst,style) {
+    // Native CSSOM assignment of individually allowlisted properties;
+    // no stylesheet adoption or raw CSS from the untrusted document.
+    var allowed=["color","background-color","font-family","font-weight","font-style","font-size","text-decoration-line","text-align","white-space","overflow-wrap","border-color","border-width","border-style"];
+    for(var i=0;i<allowed.length;i++) {
+        var prop=allowed[i],value=style.getPropertyValue(prop);
+        if(!value || /url\s*\(|var\s*\(|expression\s*\(/i.test(value)) continue;
+        if(prop==="font-size" && !/^(?:[1-9][0-9]?|1[0-2][0-9])(?:px|pt)$/.test(value)) continue;
+        if(prop==="border-width" && !/^(?:[0-9]|1[0-6])(?:px|pt)$/.test(value)) continue;
+        dst.style.setProperty(prop,value);
+    }
 }
-
-function showGrepLineWalkthroughContent(line, fname) 
-{
-    var content = Base64.decode(externalContent[fname]);
-    popupWithLineNumber(content,fname,line);
+function spectralReadOnlyPreview(txt,bytes,target) {
+    var generator=spectralPreviewWindow();
+    if(!generator) return;
+    var doc=generator.document;
+    var notice=doc.createElement("p");notice.className="preview-notice";
+    notice.textContent="Read-only rich preview. Scripts, forms, remote resources and interactive embedded controls are disabled. Download the exact original only if you intend to review or open it as trusted content.";
+    doc.body.appendChild(notice);
+    spectralOriginalDownload(doc,bytes,"spectral-original.html");
+    // The template has no browsing context. Parse there, then create
+    // only allowlisted native elements; never adopt original nodes.
+    var template=doc.createElement("template");
+    template.innerHTML=txt;
+    var root=template.content.querySelector("#editor")||template.content;
+    var rules=[];
+    if(typeof CSSStyleSheet!=="undefined") {
+        Array.prototype.forEach.call(template.content.querySelectorAll("style"),function(style) {
+            try {
+                var sheet=new CSSStyleSheet();
+                // Constructed sheet never adopted: import/remote URLs
+                // cannot be applied, only safe individual rules copied.
+                sheet.replaceSync(style.textContent);
+                Array.prototype.forEach.call(sheet.cssRules,function(rule) {
+                    if(rule.type===1 && /^\.[A-Za-z_][A-Za-z0-9_-]*$/.test(rule.selectorText)) rules.push(rule);
+                });
+            } catch(_) {}
+        });
+    }
+    var used=Object.create(null),budget=100000,truncated=false;
+    var allowed=["DIV","P","SPAN","PRE","CODE","B","STRONG","I","EM","U","S","SMALL","H1","H2","H3","H4","H5","H6","UL","OL","LI","TABLE","THEAD","TBODY","TFOOT","TR","TD","TH","BR","HR","BLOCKQUOTE","DETAILS","SUMMARY","IMG","AUDIO","VIDEO"];
+    var blocked=["SCRIPT","STYLE","IFRAME","OBJECT","EMBED","LINK","META","BASE","FORM","INPUT","TEXTAREA","SELECT","TEMPLATE","SVG","MATH","NOSCRIPT"];
+    function copy(node,parent,depth) {
+        if(--budget<0 || depth>64) {truncated=true;return;}
+        if(node.nodeType===3) {parent.appendChild(doc.createTextNode(node.textContent));return;}
+        if(node.nodeType!==1) return;
+        var tag=node.tagName.toUpperCase();
+        if(blocked.indexOf(tag)>=0) return;
+        if(tag==="BUTTON") {
+            var hint=doc.createElement("span");hint.className="preview-attachment";
+            hint.textContent=node.getAttribute("data-spectral-label")||node.textContent||"embedded control";
+            parent.appendChild(hint);return;
+        }
+        var safeTag=tag==="A"?"span":allowed.indexOf(tag)>=0?tag.toLowerCase():"span";
+        var dst=doc.createElement(safeTag);
+        var id=node.getAttribute("id");
+        if(id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && !used[id]) {dst.id=id;used[id]=true;}
+        ["data-spectral-target-id","data-spectral-line-id"].forEach(function(attr) {
+            var val=node.getAttribute(attr);
+            if(val && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(val)) dst.setAttribute(attr,val);
+        });
+        var classes=(node.getAttribute("class")||"").split(/\s+/).filter(function(c){return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(c);});
+        if(classes.length) dst.className=classes.join(" ");
+        rules.forEach(function(rule){if(classes.indexOf(rule.selectorText.slice(1))>=0) spectralStylePreview(dst,rule.style);});
+        if(node.style) spectralStylePreview(dst,node.style);
+        if(tag==="IMG"||tag==="AUDIO"||tag==="VIDEO") {
+            var kind=tag.toLowerCase()==="img"?"image":tag.toLowerCase();
+            var src=node.getAttribute("src");
+            if(!spectralInlineMediaURL(src,kind)) {
+                dst=doc.createElement("span");dst.className="preview-attachment";dst.textContent="[external or unsupported media omitted in preview]";
+            } else {
+                dst.src=src;
+                if(kind==="image") dst.alt=node.getAttribute("alt")||"embedded image";
+                else dst.controls=true;
+            }
+        } else {
+            Array.prototype.forEach.call(node.childNodes,function(child){copy(child,dst,depth+1);});
+        }
+        parent.appendChild(dst);
+    }
+    var area=doc.createElement("section");
+    Array.prototype.forEach.call(root.childNodes,function(node){copy(node,area,0);});
+    doc.body.appendChild(area);
+    if(truncated) {
+        var limit=doc.createElement("p");limit.textContent="Preview size limit reached. The original download is unchanged.";doc.body.appendChild(limit);
+    }
+    if(target) spectralSelectDocument(doc,generator,target);
+    generator.focus();
 }
-
-function showText(str, popupid)
-{
-  dec = Base64.decode(str);
-  popup(dec, popupid);
-} 
-
-function showTextHtml(str, popupid)  {
-  dec = Base64.decode(str);
-  popupHtml(dec, popupid);
-  
-} 
-
-function showTextTsv(str, popupid)  {
-  dec = Base64.decode(str);
-  popupTsv(dec, popupid);
-  
-} 
+function popupHtml(txt,popupid,bytes) {spectralReadOnlyPreview(txt,bytes,null);}
+function popupHtmlAndGotoTag(txt,popupid,tag,bytes) {spectralReadOnlyPreview(txt,bytes,tag);}
+function showWalkthroughContent(tag,fname) {
+    if(!Object.prototype.hasOwnProperty.call(externalContent,fname)) return;
+    try {var bytes=spectralBase64Bytes(externalContent[fname]);popupHtmlAndGotoTag(spectralUtf8(bytes),fname,tag,bytes);}
+    catch(error) {console.warn(error);}
+}
+function showGrepLineWalkthroughContent(line,fname) {
+    if(!Object.prototype.hasOwnProperty.call(externalContent,fname)) return;
+    try {var bytes=spectralBase64Bytes(externalContent[fname]);popupWithLineNumber(spectralUtf8(bytes),fname,line);}
+    catch(error) {console.warn(error);}
+}
+function showText(str,popupid) {try {var bytes=spectralBase64Bytes(str);popup(spectralUtf8(bytes),popupid,bytes);} catch(error){console.warn(error);}}
+function showTextHtml(str,popupid) {
+    try {var bytes=spectralBase64Bytes(str);popupHtml(spectralUtf8(bytes),popupid,bytes);} catch(error){console.warn(error);}
+}
+function showTextTsv(str,popupid) {
+    try {var bytes=spectralBase64Bytes(str);popupTsv(spectralUtf8(bytes),popupid,bytes);} catch(error){console.warn(error);}
+}
+function spectralNote(button) {
+    var selected=button.getAttribute("data-spectral-select");
+    if(selected && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(selected)) selectSpan(selected);
+    var code=button.getAttribute("data-message");
+    var format=button.getAttribute("data-spectral-format");
+    if(format==="html") showTextHtml(code,button.id);
+    else if(format==="tsv") showTextTsv(code,button.id);
+    else if(format==="text") showText(code,button.id);
+    return false;
+}
+function spectralAttachment(button) {
+    var kind=button.getAttribute("data-spectral-kind"),src=button.getAttribute("data-spectral-src");
+    if(!spectralInlineMediaURL(src,kind) && !spectralLocalAssetURL(src)) return false;
+    if(kind==="download") {
+        var a=document.createElement("a");a.href=src;a.download=button.getAttribute("data-spectral-name")||"spectral-attachment.bin";
+        document.body.appendChild(a);a.click();a.remove();
+    } else if(kind==="image"||kind==="audio"||kind==="video") {
+        spectralPlayMedia(kind,src);
+    }
+    return false;
+}
 
 function selectSpan(className) {
       const spans = document.querySelectorAll('span.'+className);
@@ -8669,92 +9499,61 @@ function selectSpan(className) {
       selection.addRange(range);
 }
     
-function selectText(containerid) {
-    if (document.selection) { // IE
-        var range = document.body.createTextRange();
-        element = document.getElementById(containerid);
-        if(element != null)
-        {
-            range.moveToElementText(element);
-            range.select();
-            element.scrollIntoView();
-            setTimeout(function() {
-                    element.scrollIntoView({ behavior: "smooth" });
-                }, 1000);
-        }
-    } else if (window.getSelection) {
-        var range = document.createRange();
-        element = document.getElementById(containerid);
-        if (element != null)
-        {
-            range.selectNode(element);
-            window.getSelection().removeAllRanges();
-            window.getSelection().addRange(range);
-            element.scrollIntoView();
-            setTimeout(function() {
-                    element.scrollIntoView({ behavior: "smooth" });
-                }, 1000);
-            
-        }
+function spectralNavigation(link) {
+    var action = link.getAttribute("data-spectral-action");
+    var go = link.getAttribute("data-spectral-go");
+    var key = link.getAttribute("data-spectral-key");
+    if (action === "select") {
+        selectText(go);
+    } else if (action === "walkthrough" && Object.prototype.hasOwnProperty.call(externalContent,key)) {
+        showWalkthroughContent(go,key);
+    } else if (action === "grep" && /^[1-9][0-9]{0,8}$/.test(go) && Object.prototype.hasOwnProperty.call(externalContent,key)) {
+        showGrepLineWalkthroughContent(Number(go),key);
     }
+    return false;
+}
+function selectText(containerid) {spectralSelectDocument(document,window,containerid);}
+function spectralSelectDocument(doc,win,containerid) {
+    var element = doc.getElementById(containerid);
+    if (!element) return;
+    // Every fragment belongs to the same literal range identifier.
+    // Compare attributes as data; never construct a CSS selector from
+    // a supplied identifier. Multiple crossing styled spans are safe.
+    var nodes = doc.querySelectorAll('[data-spectral-target-id],[data-spectral-line-id]');
+    var parts = Array.prototype.filter.call(nodes,function(node) {
+        return node.getAttribute("data-spectral-target-id") === containerid ||
+               node.getAttribute("data-spectral-line-id") === containerid;
+    });
+    if (win.getSelection) {
+        var range=doc.createRange();
+        if (parts.length) {range.setStartBefore(parts[0]);range.setEndAfter(parts[parts.length-1]);}
+        else {range.selectNode(element);}
+        win.getSelection().removeAllRanges();
+        win.getSelection().addRange(range);
+    } else if (doc.selection) {
+        var legacy=doc.body.createTextRange();
+        legacy.moveToElementText(element);
+        legacy.select();
+    }
+    element.scrollIntoView();
 }
 
-function playVideo(txt,popupid)
-{
-var generator=window.open('',popupid,',resizable=false,height=400,width=500,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\nvideo {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-  doc.write("<body><video controls id=myarea>");
-  doc.write("</video></body></html>");
-  generator.focus();
-  doc.getElementById('myarea').src = txt;
-  doc.close();
+function spectralPlayMedia(kind,src) {
+    if(kind!=="image"&&kind!=="audio"&&kind!=="video") return;
+    var local=spectralLocalAssetURL(src);
+    if(!local&&!spectralInlineMediaURL(src,kind)) return;
+    var generator=spectralPreviewWindow(local);
+    if(!generator) return;
+    var doc=generator.document;
+    // Typed media, not a top-level navigation which might sniff HTML.
+    var element=doc.createElement(kind==="image"?"img":kind);
+    element.src=src;if(kind!=="image") element.controls=true;
+    doc.body.appendChild(element);
 }
-
-function playAudio(txt,popupid)
-{
-var generator=window.open('',popupid,',resizable=false,height=100,width=400,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\nvideo {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-  doc.write("<body><audio controls id=myarea>");
-  doc.write("</audio></body></html>");
-  generator.focus();
-  doc.getElementById('myarea').src = txt;
-  doc.close();
-  audio = new Audio(txt);
-  audio.play();
-}
-
-function playSound(txt,popupid)
-{
-  audio = new Audio(txt);
-  audio.play();
-}
-
-
-function playImage(txt,popupid)
-{
-  var generator=window.open('',popupid,',resizable=false,height=600,width=800,titlebar=0,toolbar=0');
-  var doc = generator.document;
-  doc.write("<html><head>");
-  doc.write("<style type=\"text/css\">");
-  doc.write("body { background-color: white ;  color: black; }"); 
-  doc.write("\nvideo {width: 100%;  height: 100%; }"); 
-  doc.write("</style></head>");
-  doc.write("<body><img  id=myarea>");
-  doc.write("</img></body></html>");
-  generator.focus();
-  doc.getElementById('myarea').src = txt;
-  doc.close();
-}
+function playVideo(txt,popupid) {spectralPlayMedia("video",txt);}
+function playAudio(txt,popupid) {spectralPlayMedia("audio",txt);}
+function playSound(txt,popupid) {spectralPlayMedia("audio",txt);}
+function playImage(txt,popupid) {spectralPlayMedia("image",txt);}
 
 }
 if {$commentable} {
@@ -8807,7 +9606,7 @@ window.document.addEventListener(
 <html>
 <head>
 <meta http-equiv=\"content-type\" content=\"text/html; charset=UTF-8\">
-<title>$filename</title>
+<title>[html_preproc $filename]</title>
 <meta name=\"Generator\" content=\"Spectral\">
 <meta name=\"settings\" content=\"use_css,pre_wrap,no_foldcolumn,expand_tabs,prevent_copy=1\">"
   }
@@ -8832,65 +9631,27 @@ a {
         
 ";
 
-      if {[llength $default_font] == 1} {
-      append css_preamble "
-img {
-  display: inline-block;
-  vertical-align:middle;
-}
+    set fontCss [transform_css -font $default_font]
+    if {![regexp {font-size: ([0-9]+(?:pt|px));} $fontCss -> defaultSize]} {
+        set defaultSize 10pt
+        append fontCss " font-size: $defaultSize;"
+    }
+    append css_preamble "
+img { display: inline-block; vertical-align: middle; }
 pre {
     display: inline;
     margin: 0;
-    white-space: pre-wrap;       /* CSS 3 */
-    white-space: -moz-pre-wrap;  /* Mozilla, since 1999 */
-    white-space: -pre-wrap;      /* Opera 4-6 */
-    white-space: -o-pre-wrap;    /* Opera 7 */
-    word-wrap: break-word;       /* Internet Explorer 5.5+ */
-font-family: [lindex $default_font 0]; font-size: 10pt ; background-color: $default_background; color: $default_foreground; }
-body { font-family: [lindex $default_font 0]; background-color: $default_background ; font-size: 10pt; }
-* { font-size: 10pt; color: $default_foreground; }
-" } elseif {[llength $default_font] == 2} {
-     append css_preamble "
-img {
-  display: inline-block;
-  vertical-align:middle;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    $fontCss background-color: $safe_default_background; color: $safe_default_foreground;
 }
-
-
-pre {  
-    display: inline;
-    margin: 0;
-    white-space: pre-wrap;       /* CSS 3 */
-    white-space: -moz-pre-wrap;  /* Mozilla, since 1999 */
-    white-space: -pre-wrap;      /* Opera 4-6 */
-    white-space: -o-pre-wrap;    /* Opera 7 */
-    word-wrap: break-word;       /* Internet Explorer 5.5+ */
-    font-family: [lindex $default_font 0]; font-size: [lindex $default_font 1]pt ;  background-color: $default_background;  color: $default_foreground; }
-body { font-family: [lindex $default_font 0];  background-color: $default_background ; font-size: [lindex $default_font 1]pt;  color: $default_foreground; }
-* { font-size: [lindex $default_font 1]pt; }
+body { $fontCss background-color: $safe_default_background; color: $safe_default_foreground; }
+* { font-size: $defaultSize; }
+button.note-button::before, button.spectral-attachment::before, a.spectral-attachment::before {
+    content: attr(data-spectral-label);
+}
+.note-button, .spectral-attachment { display: inline-block; vertical-align: middle; cursor: pointer; }
 "
-} else {
-    append css_preamble "
-img {
-  display: inline-block;
-  vertical-align:middle;
-}
-pre { 
-    font-family: monospace;
-    font-size: 10pt; 
-    display: inline;
-    margin: 0;
-    //white-space: pre;
-    white-space: pre-wrap;       // CSS 3 
-    white-space: -moz-pre-wrap;  // Mozilla, since 1999 
-    white-space: -pre-wrap;      // Opera 4-6 
-    white-space: -o-pre-wrap;    // Opera 7 
-    
-    word-wrap: break-word;       // Internet Explorer 5.5+ 
-  }
-body { background-color: $default_background ;  color: $default_foreground; } 
-  "
-}
     set mid {
      
 </style> 
@@ -8901,14 +9662,11 @@ body { background-color: $default_background ;  color: $default_foreground; }
 <body>
    }
   }
-  append mid {
-<div id="editor" contenteditable=true>}
-set prestart {
-<pre id='vimCodeElement'>
-}
-set end {
-    </pre> </div>
-}
+  set editorStart {<div id="editor" contenteditable=true>}
+# No template whitespace inside compiler-source text. A comment before
+# its first character prevents HTML's PRE initial-newline stripping.
+set prestart {<pre id='vimCodeElement'><!--Spectral source begins-->}
+set end {</pre></div>}
 if {$commentable} {
    append end {
     <br/>
@@ -8931,8 +9689,10 @@ set current_filename [ get_current_filename ];
 global external_hyperrefs;
 append end {
 <!-- vim: set foldmethod=manual : -->}
-    global jmtags;
-    array set jmtags  {};
+    global jmtags jmtag_order;
+    array unset jmtags;
+    array set jmtags {};
+    set jmtag_order {};
     set css "";
     set pre "";
     set imagelist "";
@@ -8941,284 +9701,117 @@ append end {
     set imagecount 0;
     set notecount 0;
     set audiocount 0;
+    set assetCounts {};
     set in_string 0;
     set tag_stack {};
+    set navActive {};set navEmitted {};set line 1;set lineEmitted {};set navOrdinal 0
     foreach {key value index} $save \
     {
+        incr navOrdinal
         switch $key \
-        {   exec    { 
-                      if {[lrange $value 1 2] == "tag configure"} {
-                          set tname [lindex $value 3];
-                          set jmtags($tname) [lrange $value 4 end]
-                       }
-                    }
-            text    { 
-                append pre [html_preproc $value]
-            }
-            tagon   {
-                regsub -all {#} $value {c} value;
-                foreach item $tag_stack {
-                    append pre "</span>"
+        {   exec {
+                # Legacy exec shape is data even during HTML export.
+                if {[lindex $value 0] eq {$w} && [lrange $value 1 2] eq {tag configure}} {
+                    set spec [hlt:parseTagSpec [lrange $value 3 end]]
+                    set tname [lindex $spec 0]
+                    if {$tname ni $jmtag_order} {lappend jmtag_order $tname}
+                    set jmtags($tname) [lrange $spec 1 end]
                 }
-                if {$value == "link"} {
-                    append pre "</pre>"
-                    append pre "<a href=\"";
-                } elseif {[string first "target_" $value] == 0} {
-                    set word [string range $value 7 end];
-                    append pre "</pre>"
-                    append pre "<span id=${word}><pre>";
-                } elseif {[string first "hyperref_" $value] == 0} {
-                    set word [string range $value 9 end];
-                    append pre "</pre>"
-                    if {[info exists external_hyperrefs($word)]} {
-                        if {$walkthrough} {
-                           set fname $external_hyperrefs($word);
-                           if {$fname == $current_filename} {
-                                append pre "<a href=#${word} onClick=\"javascript:selectText('${word}');\">";
-                            } else {
-                               if {[string first "line_" $word] == 0} {
-                                   regsub -all {line_[^_]+_} $word {} greplinenum;
-                                   append pre "<a class=\"link-style\" onclick=\"showGrepLineWalkthroughContent(${greplinenum},\'${fname}\')\" >";
-
-                               } else {
-                                   append pre "<a class=\"link-style\" onclick=\"showWalkthroughContent(\'${word}\',\'${fname}.html\')\" >";
-                                }
-                            }
-                        } else {
-                            set fname $external_hyperrefs($word);
-                            if {$fname == $current_filename} {
-                                append pre "<a href=#${word} onClick=\"javascript:selectText('${word}');\">";
-                            } else {
-                                if {[string first "line_" $word] == 0} {
-                                    regsub -all {line_[^_]+_} $word {} greplinenum;
-                                    append pre "<a href=${fname}#${greplinenum} >";
-                                } else {
-                                   append pre "<a href=${fname}.html#${word} >";
-                                }
-                            }
-                        }
-                    } else {
-                        append pre "<a href=#${word} onClick=\"javascript:selectText('${word}');\">";
+            }
+            text {
+                append pre [spectral_html_navText $value $navActive $navPlan navEmitted line lineEmitted]
+            }
+            tagon {
+                if {[dict exists $navPlan starts $navOrdinal]} {
+                    set id [dict get $navPlan starts $navOrdinal]
+                    lappend navActive $id
+                    set spec [dict get $navPlan items $id]
+                    if {[dict get $spec kind] eq "target" && ![dict get $spec hasText]} {
+                        append pre [spectral_html_navTargetOpen $spec $id navEmitted] "</span>"
                     }
                 } else {
-                lappend tag_stack $value;
+                    foreach item $tag_stack {append pre "</span>"}
+                    lappend tag_stack [spectral_html_className $value]
+                    foreach item $tag_stack {append pre "<span class=\"$item\">"}
                 }
-                #append pre "tagon:(" $tag_stack ")"
-                foreach item  $tag_stack {
-                    append pre "<span class=\"$item\">"
-                }
-                
-
             }
-            tagoff  {
-                regsub -all {#} $value {c} value;
-
-                if {$value == "link"} {
-                    append pre "\">link</a>";
-                    append pre "<pre><span></span>";
+            tagoff {
+                if {[dict exists $navPlan stops $navOrdinal]} {
+                    lremove navActive [dict get $navPlan stops $navOrdinal]
                 } else {
-                     foreach item $tag_stack {
-                        append pre "</span>"
-                    }
-                    if {[string first "target_" $value] == 0} {
-                        set word [string range $value 7 end];
-                        append pre "</pre></span>"
-                        append pre "<pre><span></span>";
-                    } elseif {[string first "hyperref_" $value] == 0} {
-                        set word [string range $value 9 end];
-                       
-                        append pre "</a>"
-                        append pre "<pre><span></span>";
-                    } else {
-                       lremove tag_stack $value;
-                    }
+                    foreach item $tag_stack {append pre "</span>"}
+                    lremove tag_stack [spectral_html_className $value]
+                    foreach item $tag_stack {append pre "<span class=\"$item\">"}
                 }
-                #append pre "tagoff:(" $tag_stack ")"
-                foreach item $tag_stack {
-                    append pre "<span class=\"$item\">"
-                }
-                
             }
             image {
-                global image_filenames;
-                set fname [set image_filenames($value)];
-
-                 foreach item $tag_stack {
-                    append pre "</span>"
+                global image_filenames
+                if {![info exists image_filenames($value)]} {
+                    error "Cannot export image: its local attachment reference is unavailable."
                 }
-               
-                append pre "</pre>";
-                foreach item $tag_stack {
-                        append pre "<span class=\"$item\">"
-                }
-                set uid [guid];
-                incr imagecount;
-                regsub -all {^.*/} $fname "" fname;
-                
-                append imagelist "\n<a href=#${uid}>image ${imagecount}</a><br/>"
-                append pre "<a name=${uid}><img  id=\"" "img_${uid}" "\" /></a>"
-                if {$absolute_image_path} {
-                      set imgfile  "file:///$folder/${uid}_$fname" 
-                } else {
-                      set imgfile  "${uid}_$fname" 
-                }
-
-
-                ###########
-
-                if {$embedNotes} {
-                        set filecont [read_file_contents [set image_filenames($value)]];
-                        set fileextension [get_file_extension  [set image_filenames($value)]];
-                        set filebase64 [base64::encode $filecont]; 
-                        append script_preamble "
-var image_${uid} = document.getElementById(\"img_${uid}\");
-image_${uid}.src = `data:image/${fileextension};base64,${filebase64}`; 
-                "
-                } else {
-                        file copy -force [set image_filenames($value)] "$folder/${uid}_$fname";
-                        append script_preamble "
-var image_${uid} = document.getElementById(\"img_${uid}\");
-image_${uid}.src = \"$imgfile\"; 
-                "
-                }
-                ###########
-
-                foreach item $tag_stack {
-                    append pre "</span>"
-                }
-
-                
-              append pre "<pre><span></span>";
-              foreach item $tag_stack {
-                    append pre "<span class=\"$item\">"
-               }
+                set path $image_filenames($value)
+                set bytes [spectral_html_assetBytes $path]
+                incr imagecount
+                set id [spectral_html_assetId $bytes image assetCounts]
+                set label "image $imagecount"
+                append imagelist "<a href=\"#$id\">[html_preproc $label]</a><br>"
+                append pre [spectral_html_mediaAtom $id $label $path $bytes $folder $embedNotes $absolute_image_path 1]
             }
-            window \
-            {
-                global doExportButtonsToHtml;
-                global general_filenames;
-                global sound_filenames;
+            window {
+                global doExportButtonsToHtml general_filenames sound_filenames
                 if {[info exists sound_filenames($value)]} {
-                    set fname [set sound_filenames($value)];
-                    foreach item $tag_stack {
-                      append pre "</span>"
-                    }
-                 
-                    append pre "</pre>";
-                    foreach item $tag_stack {
-                        append pre "<span class=\"$item\">"
-                    }
-                    set uid [guid];
-                    incr audiocount;
-                    regsub -all {^.*/} $fname "" fname;
-                 
-                    set soundfilename [set sound_filenames($value)];
-                    if {[file exists "$soundfilename.mp3"]} {
-                        set soundfilename "${soundfilename}.mp3";
-                        set fname "$fname.mp3";
-                    } 
-                    set fname_len [string length $fname];
-                    set fname_ext [string range $fname [expr $fname_len -3] $fname_len];
-                    
-                    
-                    append audiolist "\n<a href=#${uid}>media ${audiocount}</a><br/>"
-                    if {$fname_ext == "mp3" || $fname_ext == "wav"} {
-                          append pre "<a name=${uid} onclick=\"playAudio(media_data_${uid}(),'${uid}');\"><button>\u25BA ${audiocount}</button></a>";
-                    } elseif {$fname_ext == "mp4" || $fname_ext == "ogg"} {
-                        append pre "<a name=${uid} onclick=\"playVideo(media_data_${uid}(),'${uid}');\"><button>\u25BA ${audiocount}</button></a>";
-                    } elseif {$fname_ext == "png" || $fname_ext == "jpg" || $fname_ext == "gif" } {
-                        append pre "<a name=${uid} onclick=\"playImage(media_data_${uid}(),'${uid}');\"><button>\u25BA ${audiocount}</button></a>";
-                    }
-                    foreach item $tag_stack {
-                      append pre "</span>"
-                    }
-
-                    if {$embedNotes} {
-                        set filecont [read_file_contents $soundfilename];
-                        set fileextension [get_file_extension  $soundfilename];
-                        set filebase64 [base64::encode $filecont]; 
-                        append media_data "
-                        function media_data_${uid} () \{
-                            return `data:audio/${fileextension};base64,${filebase64}`; 
-                        \} 
-                        ";
-                     } else {
-                        file copy -force $soundfilename "$folder/${uid}_$fname";
-                        append media_data "
-                        function media_data_${uid} () \{
-                            return `$folder/${uid}_$fname`; 
-                        \} 
-                        " 
-                     }
-                    append pre "<pre><span></span>"
-                    foreach item $tag_stack {
-                        append pre "<span class=\"$item\">"
-                    }
-                } elseif {[info exists general_filenames($value)] && $doExportButtonsToHtml } {
-                    incr notecount;
-                    global comment_tags;
-                    global global_generator_tags;
-                    global global_verifier_tags;
-                    set cmttag "";
-                    set selspan "";
-                    set buttonsym "\u2020" 
-                    if {[info exists comment_tags($value)]} {
-                        set cmttag [set comment_tags($value)];
-                        set selspan "selectSpan('$cmttag');";
-                        set buttonsym "\u00a7"
-                    } elseif {[info exists global_generator_tags($value)]} {
-                        set gentag [set global_generator_tags($value)];
-                        set selspan "selectSpan('$gentag');";
-                        set buttonsym "\u2021"
-                    } elseif {[info exists global_verifier_tags($value)]} {
-                        set gentag [set global_verifier_tags($value)];
-                        set selspan "selectSpan('$gentag');";
-                        set buttonsym "\u2021"
-                    }
-                    set fname [set general_filenames($value)];
-                    foreach item $tag_stack {
-                      append pre "</span>"
-                    }
-                    append pre "</pre>";
-                    foreach item $tag_stack {
-                        append pre "<span class=\"$item\">"
-                    }
-                    set uid [guid];
-                    regsub -all {^.*/} $fname "" fname;
-                    set filecont [read_file_contents [set general_filenames($value)]];
-                    set notecont [string range $filecont 10 end];
-                    if {[string range $filecont 0 9] == "indexentry"} {
-                        append notelist "\n<a href=#${uid}>note ${notecount}:$notecont</a><br/>"
-                    } else {
-                        append notelist "\n<a href=#${uid}>note ${notecount}</a><br/>"
-                    }
-                    if {$embedNotes} {
-                        set encoded [base64::encode $filecont]; 
-                        if {[regexp -nocase {html?$} $fname]} {
-                            append pre "<a name=\"${uid}\"></a><button onclick=\"${selspan}showTextHtml(`${encoded}`,'${uid}')\">${buttonsym} ${notecount}</button>"
-                        } elseif {[regexp -nocase {tsv$} $fname]} {
-                            append pre "<a name=\"${uid}\"></a><button onclick=\"${selspan}showTextTsv(`${encoded}`,'${uid}')\">${buttonsym} ${notecount}</button>"
-                        } else {
-                            append pre "<a name=\"${uid}\"></a><button onclick=\"${selspan}showText(`${encoded}`,'${uid}')\">${buttonsym} ${notecount}</button>"
+                    set path $sound_filenames($value)
+                    if {[file isfile "$path.mp3"]} {append path .mp3}
+                    set bytes [spectral_html_assetBytes $path]
+                    incr audiocount
+                    set id [spectral_html_assetId $bytes media assetCounts]
+                    set label "media $audiocount"
+                    append audiolist "<a href=\"#$id\">[html_preproc $label]</a><br>"
+                    append pre [spectral_html_mediaAtom $id "\u25BA $audiocount" $path $bytes $folder $embedNotes $absolute_image_path]
+                } elseif {[info exists general_filenames($value)]} {
+                    if {!$doExportButtonsToHtml} continue
+                    global comment_tags global_generator_tags global_verifier_tags
+                    set path $general_filenames($value)
+                    set bytes [spectral_html_assetBytes $path]
+                    incr notecount
+                    set id [spectral_html_assetId $bytes note assetCounts]
+                    set symbol "\u2020";set selectClass ""
+                    foreach {map sym} {comment_tags § global_generator_tags ‡ global_verifier_tags ‡} {
+                        if {[info exists ${map}($value)]} {
+                            set selectClass [spectral_html_className [set ${map}($value)]]
+                            set symbol $sym
+                            break
                         }
-                        
+                    }
+                    set label "note $notecount"
+                    if {![catch {set raw [::spectral_tk_source_guard::decode $bytes]}]} {
+                        if {[string range $raw 0 9] eq "indexentry"} {
+                            set entry [string range $raw 10 169]
+                            if {[string length $raw]>170} {append entry "\u2026"}
+                            append label ":$entry"
+                        }
+                        set format text
+                        switch -nocase -- [file extension $path] {
+                            .html - .htm {set format html}
+                            .tsv {set format tsv}
+                        }
+                        append pre [spectral_html_noteAtom $id "$symbol $notecount" $path $bytes $format $selectClass $folder $embedNotes $absolute_image_path]
                     } else {
-                        file copy -force [set general_filenames($value)] "$folder/${uid}_$fname"; 
-                        append pre "<a name=\"${uid}\" href=\"" "${uid}_$fname" "\"></a><button>${buttonsym} ${notecount}</button></a>"
+                        # A non-UTF8 generic file is not a lossy text note.
+                        # Its exact original bytes remain downloadable.
+                        append pre [spectral_html_mediaAtom $id "attachment $notecount" $path $bytes $folder $embedNotes $absolute_image_path]
                     }
-                    foreach item $tag_stack {
-                        append pre "</span>"
-                    }
-                    append pre "<pre><span></span>";
-                    foreach item $tag_stack {
-                        append pre "<span class=\"$item\">"
-                    }
-
+                    append notelist "<a href=\"#$id\">[html_preproc $label]</a><br>"
+                } else {
+                    error "Cannot export an unmapped live attachment; use a verified HLT document."
                 }
             }
         }
     }
 
+    if {[dict get $navPlan localLines] && ![dict exists $lineEmitted $line]} {
+        append pre [spectral_html_navLineOpen $line lineEmitted] "</span>"
+    }
     set css [create_css];
     
    append script_preamble "
@@ -9229,14 +9822,11 @@ image_${uid}.src = \"$imgfile\";
       </script>
    "
     
-    if {$commentable} {
-         append out $preamble $script_preamble $css_preamble $css $mid $prestart
-    } else {
-        if {$withMediaIndex} {
-        append out $preamble $script_preamble $css_preamble $css  $mid $imagelist $notelist $audiolist $prestart; } else {
-          append out $preamble $script_preamble $css_preamble $css  $mid $prestart;  
-        }
+    append out $preamble $script_preamble $css_preamble $css $mid
+    if {!$commentable && $withMediaIndex} {
+        append out {<nav aria-label="Media index">} $imagelist $notelist $audiolist {</nav>}
     }
+    append out $editorStart $prestart
     # append out "\n" [array get jmtags] "\n";
     append out $pre;
     append out $end;
@@ -9248,55 +9838,129 @@ proc get_file_extension {fname} {
     return [string range $extn 1 end];
 }
 
-proc transform_css {key val} {
-    if {$key == "-font"} {
-       set linethru "";
-       set underline "";
-
-      if { [lsearch $val underline] != -1 } {
-            set linethru "text-decoration : underline;"
-      }  
-      if { [lsearch $val overstrike] != -1 } {
-            set linethru "text-decoration : line-through;"
-      }
-      if {[llength $val] == 1} {
-          return "font-family : \"$val\" ;  $linethru $underline";
-      } elseif {[llength $val] == 2} {
-          return "font-family : \"[lindex $val 0]\" ; font-size : [lindex $val 1]pt ; $linethru $underline"
-      } else  {
-          return "font-family : \"[lindex $val 0]\" ; font-size : [lindex $val 1]pt ; font-weight: [lindex $val 2]; $linethru $underline"
-      }
-    } elseif {$key == "-underline" && $val} {
-        return "text-decoration : underline ;"
-    } elseif {$key == "-overstrike" && $val} {
-        return "text-decoration : line-through;"
-    } else {
-      array set lookup {
-         -foreground color
-         -background background-color
-         -relief relief
-         -borderwidth border-width
-      }
-      return "[set lookup($key)] : $val ;"
-    } 
+# CSS presentation is serialized data, not raw style markup.
+proc spectral_html_cssString {value} {
+    set out ""
+    foreach ch [split $value ""] {
+        scan $ch %c cp
+        if {$cp<32 || $cp==127 || $cp in {34 38 39 59 60 62 92 123 125}} {
+            append out [format {\%06x } $cp]
+        } else {append out $ch}
+    }
+    return [format {"%s"} $out]
 }
-
-proc create_css {} {
-    set out "";
-    global jmtags;
-    set names [array names jmtags];
-    foreach name $names {
-        set attribs [set jmtags($name)];
-
-        set cssname $name;
-        regsub -all  {#}  $cssname c cssname;
-        append out "\n.${cssname} \{ "
-        foreach {key val} $attribs  {
-            append out "[transform_css $key $val] ";
+proc spectral_html_cssColor {value} {
+    if {![catch {lassign [winfo rgb . $value] r g b}]} {
+        if {[string is integer -strict $r] && [string is integer -strict $g] && [string is integer -strict $b] &&
+            $r>=0 && $r<=65535 && $g>=0 && $g<=65535 && $b>=0 && $b<=65535} {
+            return [format "#%02x%02x%02x" [expr {$r/257}] [expr {$g/257}] [expr {$b/257}]]
         }
+    }
+    if {[regexp {\A#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\Z} $value]} {return $value}
+    if {[regexp {\A[A-Za-z][A-Za-z0-9 ]{0,63}\Z} $value]} {return [string map {" " ""} $value]}
+    return ""
+}
+proc spectral_html_cssDistance {value {negative 0}} {
+    if {![regexp {\A(-?[0-9]{1,5}(?:\.[0-9]{1,4})?)([cmip]?)\Z} $value -> number unit]} {return ""}
+    if {[scan $number %f parsed]!=1} {return ""}
+    if {!$negative && $parsed<0} {return ""}
+    if {abs($parsed)>10000} {return ""}
+    set suffix [dict get [dict create "" px c cm m mm i in p pt] $unit]
+    return "$number$suffix"
+}
+proc transform_css {key val} {
+    switch -- $key {
+        -font {
+            set family $val;set size "";set weight "";set slant "";set decorations {}
+            if {![catch {set n [llength $val]}] && $n>0} {
+                set family [lindex $val 0]
+                if {$n>=2 && [string is integer -strict [lindex $val 1]]} {
+                    set amount [expr {[lindex $val 1]+0}]
+                    if {$amount>0 && $amount<=2048} {set size "${amount}pt"}
+                    if {$amount<0 && $amount>=-2048} {set size "[expr {-$amount}]px"}
+                    foreach attr [lrange $val 2 end] {
+                        switch -- $attr {
+                            normal - bold {set weight $attr}
+                            roman {set slant normal}
+                            italic {set slant italic}
+                            underline {lappend decorations underline}
+                            overstrike {lappend decorations line-through}
+                        }
+                    }
+                } elseif {$n>1} {set family $val}
+            }
+            set out "font-family: [spectral_html_cssString $family];"
+            if {$size ne ""} {append out " font-size: $size;"}
+            if {$weight ne ""} {append out " font-weight: $weight;"}
+            if {$slant ne ""} {append out " font-style: $slant;"}
+            if {[llength $decorations]} {append out " text-decoration-line: [join [lsort -unique $decorations] { }];"}
+            return $out
+        }
+        -foreground - -background {
+            set color [spectral_html_cssColor $val]
+            if {$color eq ""} {return ""}
+            set property [expr {$key eq "-foreground" ? "color" : "background-color"}]
+            return "$property: $color;"
+        }
+        -underline - -overstrike {
+            if {![string is boolean -strict $val] || !$val} {return ""}
+            return [expr {$key eq "-underline" ? "text-decoration-line: underline;" : "text-decoration-line: line-through;"}]
+        }
+        -borderwidth - -lmargin1 - -lmargin2 - -rmargin - -spacing1 - -spacing3 - -offset {
+            set distance [spectral_html_cssDistance $val [expr {$key eq "-offset"}]]
+            if {$distance eq ""} {return ""}
+            set properties [dict create -borderwidth border-width -lmargin1 margin-left -lmargin2 margin-left -rmargin margin-right -spacing1 padding-top -spacing3 padding-bottom -offset vertical-align]
+            return "[dict get $properties $key]: $distance;"
+        }
+        -relief {
+            set kinds [dict create flat none raised outset sunken inset groove groove ridge ridge solid solid]
+            if {[dict exists $kinds $val]} {return "border-style: [dict get $kinds $val];"}
+            return ""
+        }
+        -justify {if {$val in {left right center}} {return "text-align: $val;"};return ""}
+        -wrap {
+            switch -- $val {
+                none {return "white-space: pre;"}
+                word {return "white-space: pre-wrap;"}
+                char {return "white-space: pre-wrap; overflow-wrap: anywhere;"}
+            }
+            return ""
+        }
+        default {
+            # Native-only options, including elide, stipple, tabs and
+            # unknown styles, must not crash or hide literal source.
+            return ""
+        }
+    }
+}
+proc create_css {} {
+    global jmtags jmtag_order
+    set out ""
+    set names {}
+    if {[info exists jmtag_order]} {
+        foreach name $jmtag_order {if {[info exists jmtags($name)] && $name ni $names} {lappend names $name}}
+    }
+    foreach name [lsort [array names jmtags]] {if {$name ni $names} {lappend names $name}}
+    foreach name $names {
+        set attribs $jmtags($name)
+        set cssname [spectral_html_className $name]
+        append out "\n.${cssname} \{ "
+        set decorations {}
+        foreach {key val} $attribs {
+            set declaration [transform_css $key $val]
+            if {$declaration ne ""} {append out "$declaration "}
+            if {$key eq "-font" && ![catch {llength $val}] && [llength $val]>=2 &&
+                [string is integer -strict [lindex $val 1]]} {
+                if {"underline" in [lrange $val 2 end]} {lappend decorations underline}
+                if {"overstrike" in [lrange $val 2 end]} {lappend decorations line-through}
+            } elseif {$key in {-underline -overstrike} && [string is boolean -strict $val] && $val} {
+                lappend decorations [expr {$key eq "-underline" ? "underline" : "line-through"}]
+            }
+        }
+        if {[llength $decorations]} {append out "text-decoration-line: [join [lsort -unique $decorations] { }]; "}
         append out " \}"
     }
-    return $out;
+    return $out
 }
 proc show_current_view_on_overview {} {
      loadOverview;
@@ -10663,46 +11327,192 @@ proc clear_hyperlink_targets {{sel_only 1}} {
   }
 }
 
-proc copyToSpectral {} {
-     clipboard clear;
-     catch {
-         set selranges [.t tag ranges sel];
-         set first_time 1;
-         foreach {start end} $selranges {
-            .t tag remove sel $start $end;
-            if {$first_time} {
-               set first_time 0; 
-            } else {
-              clipboard append " T {\n} " 
+# BEGIN GUARDED EXPLICIT SPECTRAL CLIPBOARD
+# This historical menu workflow uses a single STRING containing embedded
+# HLT list data, not the ordinary two-format or M multi-selection stream.
+# It is a local user action and is not part of the command-server protocol.
+proc spectralEmbeddedClipboardEvidence {rich} {
+    if {[string bytelength $rich]>16777216} {error "Embedded clipboard exceeds proof budget."}
+    hlt:preflight $rich
+    set plain ""; set glyphs 0
+    foreach {kind value} $rich {
+        switch -- $kind {
+            T {append plain $value}
+            P - E {
+                if {[lindex $value 0] eq "sel"} {error "Clipboard cannot assign the selection tag."}
+                foreach {option val} [lrange $value 1 end] {
+                    if {$option in {-bgstipple -fgstipple} && [string match @* $val]} {
+                        error "Clipboard style cannot load an external bitmap."
+                    }
+                }
             }
+            S - /S {
+                if {$value eq "sel"} {error "Clipboard cannot assign the selection tag."}
+            }
+            EI - EN - EC - EM - EF {incr glyphs}
+            default {
+                # Whole-document appearance, external file mappings or
+                # references, and executable generator/verifier controls
+                # are not portable insertions. Refuse rather than strip.
+                error "Clipboard record is not an embedded insertion: $kind"
+            }
+        }
+    }
+    return [dict create plain $plain glyphs $glyphs]
+}
 
-            embed_images 1;
-            clipboard append [hlt:save .t $start $end];
-            embed_images 0;
-            .t tag add sel $start $end;
-         }
-     } msg;
-     #puts stderr $msg;
+proc spectralEmbeddedClipboardWrite {rich} {
+    unset -nocomplain ::spectral_linewise_clipboard
+    clipboard clear
+    clipboard append -type STRING -- $rich
+    if {[clipboard get -type STRING] ne $rich} {error "Embedded clipboard readback failed."}
+}
+
+proc copyToSpectral {} {
+    global do_embed_images
+    if {[catch {
+        set previous $do_embed_images
+        try {
+            set do_embed_images 1
+            set captured [spectralClipboardCapture .t]
+            set rich {}; set first 1
+            foreach record [dict get $captured records] {
+                if {!$first} {lappend rich T "\n"}
+                set first 0
+                lappend rich {*}[dict get $record rich]
+            }
+            if {$first} {return [spectralClipboardStatus none "Nothing selected."]}
+            set evidence [spectralEmbeddedClipboardEvidence $rich]
+            if {[dict get $evidence plain] ne [dict get $captured plain]} {error "Embedded source projection differs."}
+        } finally {
+            set do_embed_images $previous
+        }
+        spectralEmbeddedClipboardWrite $rich
+    } message options]} {
+        # Tcl return from the try is not a failure.
+        if {[dict get $options -code]==0} {return $message}
+        return [spectralClipboardStatus refused "Embedded copy could not be verified; editor unchanged."]
+    }
+    return [spectralClipboardStatus copied "Copied verified embedded Spectral data."]
+}
+
+# Classify before any mutation. A recognizable HLT prefix must never
+# become literal source just because its later records are corrupt.
+proc spectralEmbeddedClipboardDecode {payload} {
+    if {[string bytelength $payload]>16777216} {error "Clipboard exceeds proof budget."}
+    if {$payload eq ""} {return [dict create kind empty]}
+    set tokens {P E T BG DF S /S N F M I EXT C V G EI EN EC EV EG EM EF}
+    if {[catch {set first [lindex $payload 0]}]} {
+        set first ""
+        regexp {^\s*[\{"]?([^\s\{\}"]+)} $payload -> first
+    }
+    if {$first ni $tokens} {return [dict create kind plain plain $payload glyphs 0]}
+    set ev [spectralEmbeddedClipboardEvidence $payload]
+    if {[dict get $ev plain] eq "" && ![dict get $ev glyphs]} {
+        if {$payload eq [list T ""]} {return [dict create kind empty]}
+        error "No insertable content in HLT clipboard."
+    }
+    return [dict merge $ev [dict create kind rich rich $payload]]
+}
+
+proc spectralEmbeddedPasteSnapshot {w} {
+    if {![winfo exists $w] || [$w cget -state] ne "normal"} {error "Editor unavailable or read-only."}
+    set p [$w index insert]; set end [$w index "end - 1 chars"]
+    if {[$w compare $p > $end]} {error "Invalid caret."}
+    set before [$w get 1.0 $p];set after [$w get $p $end]
+    if {[string bytelength $before]+[string bytelength $after]>16777216} {error "Document exceeds proof budget."}
+    return [dict create id [winfo id $w] pos $p selection [$w tag ranges sel] \
+        before $before after $after glyphBefore [spectralClipboardGlyphIdentity $w 1.0 $p] \
+        glyphAfter [spectralClipboardGlyphIdentity $w $p $end]]
+}
+
+proc spectralEmbeddedCheckStyle {w rich} {
+    # A copied style may be safely reused only if its definition agrees
+    # with the destination's existing tag. Do not recolor existing code.
+    set known [$w tag names]
+    set definitions {}
+    foreach {kind value} $rich {
+        if {$kind ni {P E}} continue
+        set tag [lindex $value 0]
+        set options [dict create {*}[lrange $value 1 end]]
+        if {[dict exists $definitions $tag] && [dict get $definitions $tag] ne $options} {
+            error "Conflicting clipboard style definitions."
+        }
+        dict set definitions $tag $options
+        if {$tag in $known} {
+            set existing [dict create {*}[lrange [hlt:tagSpecification $w $tag] 1 end]]
+            if {[dict size $existing]!=[dict size $options]} {error "Style collision."}
+            dict for {key val} $options {
+                if {![dict exists $existing $key] || [dict get $existing $key] ne $val} {error "Style collision."}
+            }
+        }
+    }
+    foreach {kind value} $rich {
+        if {$kind in {S /S} && ![dict exists $definitions $value]} {error "Unspecified clipboard style."}
+    }
+}
+
+proc spectralCopyLastPasteRecovery {} {
+    if {![info exists ::spectral_last_paste_recovery]} {return [spectralClipboardStatus none "No incomplete paste recovery is available."]}
+    if {[catch {spectralEmbeddedClipboardWrite $::spectral_last_paste_recovery}]} {
+        return [spectralClipboardStatus refused "Could not copy paste recovery; data remains in memory."]
+    }
+    return [spectralClipboardStatus copied "Incomplete paste input copied back to clipboard."]
 }
 
 proc pasteFromSpectral {} {
-     catch {
-        set cont [clipboard get];
-        if {$cont != ""} {
-           if {[catch { hlt:restore .t $cont [.t index insert]}]} {
-               set cont1 "T {";
-               append cont1 $cont;
-               append cont1 "}"
-               hlt:restore .t $cont1 [.t index insert]
-           }
+    global update_frozen
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        set payload [clipboard get -type STRING]
+        set decoded [spectralEmbeddedClipboardDecode $payload]
+        if {[dict get $decoded kind] eq "empty"} {return [spectralClipboardStatus none "Clipboard is empty."]}
+        # Native replacement has no proven atomic rich rollback. An
+        # explicit insertion is safe to attempt only with no selection.
+        if {[dict get $snapshot selection] ne ""} {return [spectralClipboardStatus refused "Clear selection and place the caret before Paste From Spectral; nothing was replaced."]}
+        if {[dict get $decoded kind] eq "rich"} {
+            spectralEmbeddedCheckStyle .t [dict get $decoded rich]
+            if {[info exists ::global_tagsonly] && $::global_tagsonly} {error "Tag-only mode is active."}
         }
-        set selranges [.t tag ranges sel];
-        foreach {start end} $selranges {
-           .t fastdelete $start $end
-        }
-     } msg;
-     #puts stderr $msg;
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed while reading clipboard."}
+    } message options]} {
+        if {[dict get $options -code]==0} {return $message}
+        return [spectralClipboardStatus refused "Clipboard input is unavailable, malformed or incompatible; nothing was pasted. Use plain paste for literal text."]
+    }
+
+    set expected "[dict get $snapshot before][dict get $decoded plain][dict get $snapshot after]"
+    set left [dict get $snapshot glyphBefore];set right [dict get $snapshot glyphAfter]
+    set extra [dict get $decoded glyphs]
+    set previous $update_frozen
+    set failed [catch {
+        try {
+            set update_frozen 1
+            catch {.t edit separator}
+            if {[dict get $decoded kind] eq "rich"} {
+                # No fall-through to plain source after a rich attempt,
+                # even when the native restore has partially mutated.
+                hlt:restore .t [dict get $decoded rich] strictRestore clipboardInsert
+            } else {
+                .t insert [dict get $snapshot pos] [dict get $decoded plain]
+            }
+            if {![winfo exists .t] || [winfo id .t] ne [dict get $snapshot id] ||
+                [.t get 1.0 "end - 1 chars"] ne $expected} {error "Paste source readback did not verify."}
+            set ids [spectralClipboardGlyphIdentity .t 1.0 "end - 1 chars"]
+            if {[llength $ids]!=[llength $left]+$extra+[llength $right] ||
+                [lrange $ids 0 [expr {[llength $left]-1}]] ne $left ||
+                [lrange $ids [expr {[llength $left]+$extra}] end] ne $right ||
+                [.t tag ranges sel] ne ""} {error "Paste rich item/selection readback did not verify."}
+            catch {.t edit separator}
+        } finally {set update_frozen $previous}
+    }]
+    if {$failed} {
+        set ::spectral_last_paste_recovery $payload
+        return [spectralClipboardStatus incomplete "Paste could not be verified and may be partial. No fallback or selection deletion ran. Review before saving; Edit > Recover last paste input retains the original clipboard."]
+    }
+    catch {ctext::linemapUpdate .t}
+    return [spectralClipboardStatus pasted "Pasted; source and embedded item count verified."]
 }
+# END GUARDED EXPLICIT SPECTRAL CLIPBOARD
 
 proc syntaxBegin {widget} {
     
@@ -10784,60 +11594,262 @@ proc deleteSelection {w} {
        .t delete $start $end;
     }
 }
-proc copySelection {w {docut ""} } {
-    clipboard clear;
-    catch {
-        if {[hasMultiSelection]} {
-            set items {M};
-            set first_time 1;
-            set selranges [$w tag ranges sel];
-            set selranges [sortRanges $selranges];
-            foreach {start end} $selranges {
-               if {$first_time} {
-                   set first_time 0;
-               } else {
-                  clipboard append -type STRING "\n";
-               }
-               $w tag remove sel $start $end;
-               lappend items [hlt:save $w $start $end]
-               clipboard append -type STRING [$w get $start $end];
+# BEGIN GUARDED TCL CLIPBOARD
+# Capture and verify both clipboard representations before any deletion.
+# The latest verified cut is recoverable in memory, never logged or saved.
+proc spectralClipboardStatus {status message args} {
+    catch {addToStatus $message}
+    return [dict create status $status message $message {*}$args]
+}
 
-               $w tag add sel $start $end;
-               if {$docut == "cut"} {
-                   .t fastdelete $start $end;
-                }
-            
-             }
-             clipboard append -type HLT $items;
-        } else {
-          set selranges [$w tag ranges sel];
-          foreach {start end} $selranges {
-           $w tag remove sel $start $end;
-           
-           clipboard append -type HLT [hlt:save $w $start $end];
-           clipboard append -type STRING [$w get $start $end];
-           $w tag add sel $start $end;
-           if {$docut == "cut"} {
-               .t fastdelete $start $end;
-             }
-            break;
-          }
-       }
-    } msg;
-    #puts stderr $msg;
+proc spectralClipboardRanges {w {mode selection} {raw {}}} {
+    if {$mode eq "selection"} {set raw [$w tag ranges sel]}
+    if {$mode ni {selection explicit linewise}} {error "Invalid clipboard capture mode."}
+    if {[llength $raw] % 2} {error "Invalid selection range list."}
+    set last [$w index "end - 1 chars"]
+    set pairs {}
+    set previous ""
+    foreach {a b} $raw {
+        set start [$w index $a]
+        set richEnd [$w index $b]
+        if {[$w compare $start > $richEnd] || ($previous ne "" && [$w compare $previous > $start])} {error "Reversed, overlapping or unordered ranges."}
+        set previous $richEnd
+        set end $richEnd
+        if {[$w compare $end > $last]} {set end $last}
+        # Tk's final, synthetic newline is not part of the source file.
+        if {[$w compare $start < $end]} {lappend pairs [list $start $richEnd $end]}
+    }
+    return $pairs
 }
+
+proc spectralClipboardRangeEvidence {w range} {
+    lassign $range start richEnd end
+    set plain [$w get $start $end]
+    set rich [hlt:save $w $start $richEnd clipboardCopy]
+    if {[llength $rich] % 2} {error "Incomplete rich clipboard record."}
+    set projected ""; set glyphCount 0
+    foreach {kind value} $rich {
+        if {$kind eq "T"} {append projected $value}
+        if {$kind in {I EI N EN F EF M EM C EC V EV G EG}} {incr glyphCount}
+    }
+    if {$projected ne $plain} {error "Rich clipboard source projection differs from plain selection."}
+    set glyphs [$w dump -image -window $start $end]
+    if {[llength $glyphs] % 3 || [llength $glyphs]/3 != $glyphCount} {error "An embedded item could not be completely captured."}
+    return [dict create range $range plain $plain rich $rich glyphs $glyphs]
+}
+
+proc spectralClipboardGlyphIdentity {w start end} {
+    set dump [$w dump -image -window $start $end]
+    if {[llength $dump] % 3} {error "Invalid embedded item inventory."}
+    set identities {}
+    foreach {kind name index} $dump {lappend identities [list $kind $name]}
+    return $identities
+}
+
+proc spectralClipboardCapture {w {mode selection} {raw {}}} {
+    if {![winfo exists $w]} {error "Selected editor is unavailable."}
+    set id [winfo id $w]
+    set selection [$w tag ranges sel]
+    set caret ""
+    if {$mode ne "selection"} {set caret [$w index insert]}
+    set ranges [spectralClipboardRanges $w $mode $raw]
+    if {![llength $ranges]} {return [dict create records {}]}
+    set whole [$w get 1.0 "end - 1 chars"]
+    set wholeGlyphs [spectralClipboardGlyphIdentity $w 1.0 "end - 1 chars"]
+    if {[string bytelength $whole]>16777216} {error "Clipboard source exceeds proof budget."}
+    set records {};set parts {};set richParts {};set bytes 0
+    foreach range $ranges {
+        set record [spectralClipboardRangeEvidence $w $range]
+        lappend records $record
+        lappend parts [dict get $record plain]
+        lappend richParts [dict get $record rich]
+        incr bytes [string bytelength [dict get $record rich]]
+        incr bytes [string bytelength [dict get $record plain]]
+        if {$bytes>16777216} {error "Rich clipboard capture exceeds proof budget."}
+    }
+    if {![winfo exists $w] || [winfo id $w] ne $id || [$w tag ranges sel] ne $selection ||
+        ($mode ne "selection" && [$w index insert] ne $caret) ||
+        [$w get 1.0 "end - 1 chars"] ne $whole || [spectralClipboardGlyphIdentity $w 1.0 "end - 1 chars"] ne $wholeGlyphs} {error "Editor changed during clipboard capture."}
+    set rich ""
+    if {$mode eq "linewise"} {
+        # Whole lines already contain their real line separators; never
+        # append a synthetic newline as a hidden linewise sentinel.
+        foreach part $richParts {lappend rich {*}$part}
+        set plain [join $parts ""]
+    } else {
+        set plain [join $parts "\n"]
+        if {[llength $richParts]>1} {
+            set rich [list M {*}$richParts]
+        } elseif {[llength $richParts]==1} {
+            set rich [lindex $richParts 0]
+        }
+    }
+    # Preserve the distinction between a single M media record and
+    # the historical M multi-selection envelope.
+    if {($mode eq "linewise" || [llength $richParts]==1) && [lindex $rich 0] eq "M"} {
+        set rich [linsert $rich 0 T ""]
+    }
+    return [dict create widget $w id $id selection $selection whole $whole wholeGlyphs $wholeGlyphs records $records \
+        mode $mode raw $raw caret $caret plain $plain rich $rich]
+}
+
+# Private process-local exact binding of the linewise intent. The extra
+# clipboard type is a versioned nonce, not code or an authority token.
+# Other applications still see the unmodified STRING and HLT formats.
+proc spectralClipboardWrite {plain rich {linewise 0}} {
+    unset -nocomplain ::spectral_linewise_clipboard
+    set marker ""
+    if {$linewise} {
+        set marker [list SPECTRAL-LINEWISE 1 [pid] [clock clicks] [incr ::spectral_linewise_sequence]]
+    }
+    clipboard clear
+    clipboard append -type HLT -- $rich
+    clipboard append -type STRING -- $plain
+    if {$linewise} {clipboard append -type SPECTRAL_LINEWISE -- $marker}
+    if {[clipboard get -type HLT] ne $rich || [clipboard get -type STRING] ne $plain ||
+        ($linewise && [clipboard get -type SPECTRAL_LINEWISE] ne $marker)} {
+        error "Clipboard representations could not be verified."
+    }
+    if {$linewise} {set ::spectral_linewise_clipboard [dict create marker $marker plain $plain rich $rich]}
+    return $marker
+}
+
+proc spectralCopyLastCutRecovery {} {
+    if {![info exists ::spectral_last_cut_recovery]} {
+        return [spectralClipboardStatus none "No last cut recovery is available."]
+    }
+    set r $::spectral_last_cut_recovery
+    set linewise [expr {[dict exists $r linewise] && [dict get $r linewise]}]
+    if {[catch {spectralClipboardWrite [dict get $r plain] [dict get $r rich] $linewise}]} {
+        return [spectralClipboardStatus refused "Recovery clipboard write failed; captured recovery remains in memory."]
+    }
+    return [spectralClipboardStatus copied "Last cut source and rich content copied for recovery."]
+}
+
+proc copySelection {w {docut ""}} {
+    return [spectralClipboardTransfer $w selection {} $docut]
+}
+
+proc spectralClipboardTransfer {w mode raw docut {expectedCaret ""}} {
+    if {[catch {
+        if {$expectedCaret ne "" && [$w index insert] ne $expectedCaret} {error "Caret changed."}
+        set captured [spectralClipboardCapture $w $mode $raw]
+    }]} {
+        return [spectralClipboardStatus refused "Selection could not be completely captured. Nothing was deleted."]
+    }
+    set all [dict get $captured records]
+    if {![llength $all]} {return [dict create status none]}
+    set linewise [expr {$mode eq "linewise"}]
+    if {[catch {set marker [spectralClipboardWrite [dict get $captured plain] [dict get $captured rich] $linewise]}]} {
+        return [spectralClipboardStatus refused "Clipboard copy could not be verified. Nothing was deleted."]
+    }
+    if {$docut ne "cut"} {
+        if {$mode ne "selection" && [catch {
+            if {[spectralClipboardCapture $w $mode $raw] ne $captured} {error "Range changed."}
+            if {[clipboard get -type HLT] ne [dict get $captured rich] ||
+                [clipboard get -type STRING] ne [dict get $captured plain] ||
+                ($linewise && [clipboard get -type SPECTRAL_LINEWISE] ne $marker)} {error "Clipboard changed."}
+            if {[spectralClipboardCapture $w $mode $raw] ne $captured} {error "Editor changed during verification."}
+        }]} {return [spectralClipboardStatus refused "Copied range or clipboard changed; nothing was deleted."]}
+        return [spectralClipboardStatus copied "Copied source and rich selection."]
+    }
+    if {[catch {
+        if {[$w cget -state] ne "normal"} {error "Read-only widget"}
+        if {[spectralClipboardCapture $w $mode $raw] ne $captured} {error "Changed range or selection"}
+        # Verify again immediately before the destructive phase.
+        if {[clipboard get -type HLT] ne [dict get $captured rich] ||
+            [clipboard get -type STRING] ne [dict get $captured plain] ||
+            ($linewise && [clipboard get -type SPECTRAL_LINEWISE] ne $marker)} {error "Clipboard changed"}
+        if {[spectralClipboardCapture $w $mode $raw] ne $captured} {error "Editor changed during verification."}
+    }]} {
+        return [spectralClipboardStatus refused "Selection copied, but editor or clipboard changed or is read-only. Nothing was deleted."]
+    }
+    return [spectralClipboardDeleteCaptured $w $captured cut]
+}
+
+# Shared verified reverse deletion. The caller must have captured exact
+# ranges and, for a cut, already verified the clipboard publication.
+# Direct commands leave the system clipboard untouched; their recoverable
+# source/rich record is independent of the last cut.
+proc spectralClipboardDeleteCaptured {w captured operation} {
+    if {$operation ni {cut direct}} {error "Invalid deletion operation."}
+    set all [dict get $captured records]
+    if {![llength $all]} {return [spectralClipboardStatus none "Nothing to delete."]}
+    if {[catch {
+        if {[$w cget -state] ne "normal" ||
+            [spectralClipboardCapture $w [dict get $captured mode] [dict get $captured raw]] ne $captured} {
+            error "Editor changed before deletion."
+        }
+    }]} {return [spectralClipboardStatus refused "Deletion range or editor changed; nothing was deleted."]}
+    set recovery [dict create plain [dict get $captured plain] rich [dict get $captured rich] \
+        linewise [expr {[dict get $captured mode] eq "linewise"}]]
+    if {$operation eq "cut"} {
+        set label Cut;set success cut;set recoveryMenu "Recover last cut to clipboard"
+    } else {
+        set label Deleted;set success deleted;set recoveryMenu "Recover last direct deletion to clipboard"
+    }
+    if {$w eq ".t"} {catch {resetOverpaintedStuff}}
+    catch {$w edit separator}
+    if {[catch {
+        if {[$w cget -state] ne "normal" ||
+            [spectralClipboardCapture $w [dict get $captured mode] [dict get $captured raw]] ne $captured} {
+            error "Editor changed while starting deletion."
+        }
+    }]} {return [spectralClipboardStatus refused "Editor changed while starting deletion; nothing was deleted."]}
+    # Do not replace older recoverable work on a pre-mutation refusal.
+    if {$operation eq "cut"} {set ::spectral_last_cut_recovery $recovery} else {set ::spectral_last_direct_delete_recovery $recovery}
+    set deleted 0
+    set remainingPlain [dict get $captured whole]
+    set remainingGlyphs [dict get $captured wholeGlyphs]
+    foreach old [lreverse $all] {
+        set range [dict get $old range]
+        lassign $range start richEnd end
+        # Reverse order leaves earlier native indexes stable. Recheck the
+        # still-current range before each deletion, including rich glyphs.
+        if {[catch {
+            if {![winfo exists $w] || [winfo id $w] ne [dict get $captured id] || [$w cget -state] ne "normal" ||
+                [spectralClipboardRangeEvidence $w $range] ne $old ||
+                [$w get 1.0 "end - 1 chars"] ne $remainingPlain ||
+                [spectralClipboardGlyphIdentity $w 1.0 "end - 1 chars"] ne $remainingGlyphs} {error "Range changed"}
+            set expectedPlain "[$w get 1.0 $start][$w get $end "end - 1 chars"]"
+            set expectedGlyphs [concat [spectralClipboardGlyphIdentity $w 1.0 $start] \
+                [spectralClipboardGlyphIdentity $w $end "end - 1 chars"]]
+            if {$w eq ".t"} {$w fastdelete $start $end} else {$w delete $start $end}
+            # Confirm that exactly the selected source and embedded items
+            # disappeared, rather than trusting a no-op or partial deletion.
+            if {![winfo exists $w] || [winfo id $w] ne [dict get $captured id] ||
+                [$w get 1.0 "end - 1 chars"] ne $expectedPlain ||
+                [spectralClipboardGlyphIdentity $w 1.0 "end - 1 chars"] ne $expectedGlyphs} {
+                error "Deletion outcome not verified"
+            }
+        }]} {
+            catch {$w edit separator}
+            return [spectralClipboardStatus incomplete "$label stopped after $deleted range(s). Complete source/rich recovery retained; use $recoveryMenu and inspect the editor." deleted $deleted]
+        }
+        set remainingPlain $expectedPlain
+        set remainingGlyphs $expectedGlyphs
+        incr deleted
+    }
+    catch {$w edit separator}
+    return [spectralClipboardStatus $success "$label $deleted range(s); complete source/rich recovery retained." deleted $deleted]
+}
+
 proc copyPlainTextSelection {w} {
-    set ranges [$w tag ranges sel];
-    if {![llength $ranges]} {
-        return;
-    }
-    set parts {};
-    foreach {start end} $ranges {
-        lappend parts [$w get $start $end];
-    }
-    clipboard clear;
-    clipboard append -type STRING -- [join $parts "\n"];
+    if {[catch {
+        set parts {}
+        foreach range [spectralClipboardRanges $w] {
+            lassign $range start richEnd end
+            lappend parts [$w get $start $end]
+        }
+    }]} {return [spectralClipboardStatus refused "Plain source selection capture failed."]}
+    if {![llength $parts]} {return [dict create status none]}
+    if {[catch {
+        clipboard clear
+        clipboard append -type STRING -- [join $parts "\n"]
+    }]} {return [spectralClipboardStatus refused "Plain source copy failed."]}
+    return [spectralClipboardStatus copied "Copied plain source."]
 }
+# END GUARDED TCL CLIPBOARD
 
 bind .t <Control-Alt-c> {copyPlainTextSelection .t; break}
 bind .t <Control-Alt-C> {copyPlainTextSelection .t; break}
@@ -11074,54 +12086,60 @@ proc enumerate {{count 0}} {
 
 
 proc multi_paste {{prefer_text 0}} {
-
-   set selranges [.t tag ranges sel];
-   if {[llength $selranges] > 0} {
-    set result [tk_messageBox -title "Selections detected"  -message "Paste at selections?" -icon question -type yesno];
-    if {$result == "no"} {
-         pasteSingleSelection $prefer_text;
-         return;
+    global update_frozen
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        set ranges [spectralClipboardRanges .t]
+    }]} {return [spectralClipboardStatus refused "Paste destination is unavailable."]}
+    if {![llength $ranges]} {return [pasteSingleSelection $prefer_text]}
+    if {[catch {
+        set capture [spectralOrdinaryRead $prefer_text]
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed while reading clipboard."}
+        set answer [tk_messageBox -title "Selections detected" -message "Paste at selections?" -icon question -type yesno]
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed during selection prompt."}
+    }]} {return [spectralClipboardStatus refused "Paste destination or captured input changed or is invalid. Nothing was pasted."]}
+    if {$answer eq "no"} {return [pasteSingleSelection $prefer_text $capture]}
+    if {$answer ne "yes"} {return [spectralClipboardStatus none "Paste cancelled."]}
+    if {[dict get $capture kind] eq "none" || [llength [dict get $capture items]]!=1} {
+        return [spectralClipboardStatus refused "Paste one captured text/rich item at selections. For multi-row HLT or images, use the caret insertion separately."]
     }
-    global update_frozen;
-    set update_frozen 1;
-    array set starts {};
-    set multiple_inserts_in_a_line 0;
-       foreach {start end} $selranges {
-        set startline [lindex [split $start "."] 0];
-        if {[info exists starts($startline)]} {
-            set multiple_inserts_in_a_line 1;
-            break;
+    set previous $update_frozen
+    set count 0;set result {}
+    try {
+        set update_frozen 1
+        set matching [spectralEmbeddedPasteSnapshot .t]
+        # Descending native ranges avoid index shifts at earlier
+        # destinations even for multiline input. Selection is not
+        # deleted. All positions were captured before the dialog.
+        foreach range [lreverse $ranges] {
+            if {[spectralEmbeddedPasteSnapshot .t] ne $matching} {
+                set result [spectralClipboardStatus incomplete "Editor changed during selection paste; stopped after $count verified insertions." completed $count]
+                break
+            }
+            set start [lindex $range 0]
+            .t mark set insert $start
+            # The mark move must not change the source, item inventory
+            # or native selection. Rebind only the caret.
+            set moved [spectralEmbeddedPasteSnapshot .t]
+            if {![spectralOrdinarySameContent $matching $moved] || [dict get $moved pos] ne $start} {
+                set result [spectralClipboardStatus incomplete "Selection paste destination changed; stopped after $count verified insertions." completed $count]
+                break
+            }
+            set result [pasteSingleSelection $prefer_text $capture]
+            if {[dict get $result status] ne "pasted"} {break}
+            set item [lindex [dict get $capture items] 0]
+            spectralOrdinaryVerifyInsertion .t $moved [dict get $item plain] [dict get $item glyphs]
+            incr count
+            set matching [spectralEmbeddedPasteSnapshot .t]
         }
-        set starts($startline) 1;
-      }
-      if {[clipboardIsMultiLine $prefer_text]} {
-          set multiple_inserts_in_a_line 1;
-      }
-
-      set numsel [expr [llength $selranges] / 2];
-      if {$multiple_inserts_in_a_line} {
-          for {set i 0} {$i < $numsel} {incr i} {
-         
-            set selranges [.t tag ranges sel];
-            set start [lindex $selranges [expr 2*$i]];
-            set end [lindex $selranges [expr 2*$i+1]];
-            .t mark set insert $start;
-            pasteSingleSelection $prefer_text;
-         }
-        
-     } else {
-          foreach {start end} $selranges {
-            .t mark set insert $start;
-            pasteSingleSelection $prefer_text;
-          }
-     }
-
-  } else {
-       pasteSingleSelection $prefer_text;
-  }
-  set update_frozen 0;
-  update;
-
+    } on error {message options} {
+        set result [spectralClipboardStatus incomplete "Selection paste stopped after $count verified insertions; review before saving." completed $count]
+    } finally {set update_frozen $previous}
+    if {$count != [llength $ranges]} {
+        set ::spectral_last_ordinary_paste_recovery $capture
+        return [spectralClipboardStatus incomplete "Selection paste stopped after $count verified insertions. No fallback or deletion ran; recover the captured input from Edit > Recover last ordinary paste input." completed $count]
+    }
+    return [spectralClipboardStatus pasted "Pasted captured input at $count selections; verified source and item counts." completed $count]
 }
 
 proc contentIsMultiline {cont} {
@@ -11145,29 +12163,13 @@ proc contentIsMultiline {cont} {
 }
 
 proc clipboardIsMultiLine {{prefer_text 0}} {
-  if {$prefer_text && ![catch {clipboard get -type STRING} text] && $text ne ""} {
-      return [expr {[string first "\n" $text] >= 0}];
-  }
-  set result 0;
-  if { [ catch {
-   set cont [clipboard get -type HLT];
-   set firstchar [string range $cont 0 0]
-   if {$firstchar == "M"} {
-      set result 1; 
-   } else {
-       set result [contentIsMultiline $cont];
-   }
-   } ] } {
-      if { [ catch {
-        set cont [clipboard get -type STRING];
-         set result [regexp "\n" $cont];
-       } ] } {
-          return 0;
-       }
-   }
-
-   return $result;
-    
+    if {[catch {spectralOrdinaryRead $prefer_text} capture]} {return 0}
+    set items [dict get $capture items]
+    if {[llength $items]>1} {return 1}
+    foreach item $items {
+        if {[string first "\n" [dict get $item plain]]>=0} {return 1}
+    }
+    return 0
 }
 
 proc signedRegexp {regex line} {
@@ -11265,70 +12267,233 @@ proc pasteMultiLineEnd {} {
         incr row;
     }
 }
-proc pasteSingleSelection {{prefer_text 0}} {
-     if {$prefer_text && ![catch {clipboard get -type STRING} text] && $text ne ""} {
-         .t insert [.t index insert] $text;
-         ctext::linemapUpdate .t;
-         return;
-     }
-     global spectral_subfolder;
-     set has_hlt 0;
-     if {[catch {
-        set cont [clipboard get -type HLT];
-        set firstchar [string range $cont 0 0]
-        if {$firstchar == "M"} {
-           set cont [string range $cont 2 end];
-           set pos [.t index insert];
-           foreach item $cont {
-               hlt:restore .t $item $pos;
-               set lnum [expr int($pos) + 1];
-               set colnum [regsub -all {^\d+\.} $pos {}]
-               set pos ${lnum}.${colnum}
-               set line [.t get ${lnum}.0 ${lnum}.end];
-               set len  [string length $line];
-               if {$len < $colnum} {
-                 set padding "";
-                 for {set k $len} {$k < $colnum} {incr k} {
-                   append padding  " ";
-                 }
-                 .t insert ${lnum}.${len}  $padding
-               }
-               .t mark set insert ${lnum}.${colnum}
-               set has_hlt 1;
-           }
-        } else {
-           if {$cont != ""} {
-            hlt:restore .t $cont [.t index insert];
-            set has_hlt 1;
-           }
+# BEGIN GUARDED ORDINARY TCL PASTE
+# Ordinary HLT references are local absolute sidecars, not arbitrary
+# remote/volume-relative paths. Reject UNC/device syntax before probing.
+proc spectralOrdinaryClipboardReference {value {media 0}} {
+    if {$value eq "" || [string first \x00 $value]>=0 ||
+        [regexp {^[\\/]{2}|^~} $value] || [file pathtype $value] ne "absolute"} {
+        error "Clipboard attachment is not a local absolute reference."
+    }
+    if {$::tcl_platform(platform) eq "windows"} {
+        set tail [string range [string map [list "\\" /] $value] 2 end]
+        foreach component [split $tail /] {
+            if {[string first : $component]>=0 || [regexp -nocase {^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])([.]|$)} [string trimright $component " ."]]} {
+                error "Clipboard attachment is not a regular Windows path."
+            }
         }
-        
-     } msg]} {
-        #puts stderr $msg;
-     }
-     set has_text 0;
-     catch {
-     if {!$has_hlt} {
-           set cont [clipboard get -type STRING];
-           if {$cont != ""} {
-               set has_text 1;
-              .t insert [.t index insert] $cont;
-           }
-     }
-     }
-     if {!$has_text && !$has_hlt} {
+    }
+    set normalized [hlt:resolveReference $value 0 1 $media]
+    if {[regexp {^[\\/]{2}} $normalized]} {error "Network clipboard attachment is not supported."}
+    return $normalized
+}
+
+proc spectralOrdinaryRichEvidence {rich} {
+    if {[string bytelength $rich]>16777216} {error "HLT clipboard exceeds proof budget."}
+    hlt:preflight $rich
+    set plain "";set glyphs 0
+    foreach {key value} $rich {
+        switch -- $key {
+            N - F - I - M {
+                spectralOrdinaryClipboardReference $value [expr {$key eq "M"}]
+                incr glyphs
+            }
+            C {
+                spectralOrdinaryClipboardReference [lindex $value 2]
+                incr glyphs
+            }
+            default {
+                # Share the explicit embedded insertion rules. No
+                # document-wide settings, executable controls, external
+                # mappings, selection tags or external bitmap style.
+                set ev [spectralEmbeddedClipboardEvidence [list $key $value]]
+                append plain [dict get $ev plain]
+                incr glyphs [dict get $ev glyphs]
+            }
+        }
+    }
+    if {$plain eq "" && !$glyphs} {error "No insertable HLT clipboard content."}
+    return [dict create kind rich rich $rich plain $plain glyphs $glyphs]
+}
+
+proc spectralOrdinaryDecode {payload} {
+    if {[string bytelength $payload]>16777216} {error "HLT clipboard exceeds proof budget."}
+    if {![catch {spectralOrdinaryRichEvidence $payload} single]} {
+        return [dict create kind rich items [list $single] raw $payload]
+    }
+    # Historical M wrapper is valid only when every nested value is
+    # complete HLT. A genuine single media token was tested first.
+    if {[catch {llength $payload}] || [lindex $payload 0] ne "M" || [llength $payload]<2 ||
+        [llength $payload]>129} {error "Malformed or unsupported HLT clipboard."}
+    set items {}
+    foreach item [lrange $payload 1 end] {lappend items [spectralOrdinaryRichEvidence $item]}
+    return [dict create kind rich items $items raw $payload]
+}
+
+proc spectralOrdinaryPlain {text} {
+    if {[string bytelength $text]>16777216} {error "Plain clipboard exceeds proof budget."}
+    return [dict create kind plain items [list [dict create kind plain plain $text glyphs 0]] raw $text]
+}
+
+proc spectralOrdinaryRead {{prefer_text 0}} {
+    set readPlain 0
+    if {$prefer_text} {
+        set readPlain 1
+        if {![catch {clipboard get -type STRING} text] && $text ne ""} {return [spectralOrdinaryPlain $text]}
+    }
+    if {![catch {clipboard get -type HLT} rich] && $rich ne ""} {
+        # A malformed nonempty HLT stream must not silently become
+        # source or an image. The user can choose Ctrl+Alt+V explicitly.
+        return [spectralOrdinaryDecode $rich]
+    }
+    if {!$readPlain && ![catch {clipboard get -type STRING} text] && $text ne ""} {
+        return [spectralOrdinaryPlain $text]
+    }
+    return [dict create kind none items {} raw ""]
+}
+
+proc spectralOrdinaryTargets {w capture pos} {
+    set items [dict get $capture items]
+    if {[llength $items]<=1} {return [list $pos]}
+    if {![regexp {^([0-9]+)\.([0-9]+)$} $pos -> row col]} {error "Invalid multi-paste caret."}
+    set targets {}
+    foreach item $items {
+        # In a multi-row clipboard, old code could insert further items
+        # inside earlier multiline text and manufacture extra padding.
+        # For now require an existing unchanged row/column for every
+        # single-line record. No source is silently padded.
+        if {[string first "\n" [dict get $item plain]]>=0 || [string first "\r" [dict get $item plain]]>=0} {
+            error "Multiline multi-range HLT needs explicit individual insertion."
+        }
+        set target "$row.$col"
+        if {[$w index $target] ne $target || [$w compare $target > "end - 1 chars"]} {
+            error "Multi-range target column/row is unavailable."
+        }
+        lappend targets $target
+        incr row
+    }
+    return $targets
+}
+
+proc spectralOrdinarySameContent {before after} {
+    expr {[dict get $before id] eq [dict get $after id] &&
+        [dict get $before selection] eq [dict get $after selection] &&
+        "[dict get $before before][dict get $before after]" eq "[dict get $after before][dict get $after after]" &&
+        [concat [dict get $before glyphBefore] [dict get $before glyphAfter]] eq
+            [concat [dict get $after glyphBefore] [dict get $after glyphAfter]]}
+}
+
+proc spectralOrdinaryVerifyInsertion {w before plain glyphs} {
+    set expected "[dict get $before before]$plain[dict get $before after]"
+    if {![winfo exists $w] || [winfo id $w] ne [dict get $before id] ||
+        [$w get 1.0 "end - 1 chars"] ne $expected} {error "Ordinary paste source readback did not verify."}
+    set left [dict get $before glyphBefore];set right [dict get $before glyphAfter]
+    set ids [spectralClipboardGlyphIdentity $w 1.0 "end - 1 chars"]
+    if {[llength $ids]!=[llength $left]+$glyphs+[llength $right] ||
+        [lrange $ids 0 [expr {[llength $left]-1}]] ne $left ||
+        [lrange $ids [expr {[llength $left]+$glyphs}] end] ne $right} {error "Ordinary paste rich item readback did not verify."}
+}
+
+proc spectralCopyLastOrdinaryPasteRecovery {} {
+    if {![info exists ::spectral_last_ordinary_paste_recovery]} {
+        return [spectralClipboardStatus none "No ordinary paste recovery is available."]
+    }
+    set cap $::spectral_last_ordinary_paste_recovery
+    if {[catch {
+        if {[dict get $cap kind] eq "rich"} {
+            set parts {}
+            foreach item [dict get $cap items] {lappend parts [dict get $item plain]}
+            set linewise [expr {[dict exists $cap linewise] && [dict get $cap linewise]}]
+            spectralClipboardWrite [join $parts "\n"] [dict get $cap raw] $linewise
+        } else {
+            spectralEmbeddedClipboardWrite [dict get $cap raw]
+        }
+    }]} {return [spectralClipboardStatus refused "Recovery copy failed; input remains in memory."]}
+    return [spectralClipboardStatus copied "Ordinary paste input copied back to clipboard."]
+}
+
+proc pasteSingleSelection {{prefer_text 0} {capture ""}} {
+    global update_frozen spectral_subfolder
+    # Capture the editor before requesting clipboard data. Explicitly
+    # supplied capture can be reused by a later multi-selection planner.
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        if {$capture eq ""} {set capture [spectralOrdinaryRead $prefer_text]}
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed during clipboard read."}
+        if {[dict get $capture kind] ne "none"} {
+            set targets [spectralOrdinaryTargets .t $capture [dict get $snapshot pos]]
+            set rich {}
+            foreach item [dict get $capture items] {
+                if {[dict get $item kind] eq "rich"} {
+                    spectralEmbeddedCheckStyle .t [dict get $item rich]
+                    lappend rich {*}[dict get $item rich]
+                }
+            }
+            if {[llength $rich]} {
+                spectralEmbeddedCheckStyle .t $rich
+                if {[info exists ::global_tagsonly] && $::global_tagsonly} {error "Tag-only mode is active."}
+            }
+        }
+    }]} {return [spectralClipboardStatus refused "Paste input or destination could not be verified. Nothing was pasted. Use Ctrl+Alt+V for literal text."]}
+
+    if {[dict get $capture kind] eq "none"} {
+        # Only when both text representations are absent. A failed HLT
+        # restore can never reach this image branch. Keep existing local
+        # screenshot helper, and recheck the captured editor afterwards.
         if {[catch {
             set folder [file join [get_current_folder] $spectral_subfolder]
             file mkdir $folder
             set png [file join $folder [randString].png]
             while {[file exists $png]} {set png [file join $folder [randString].png]}
             exec java -jar $::spectral_clipboard_jar $png
-            if {[file exists $png]} {insertPhotoFile .t $png}
-        } message]} {addToStatus "Image paste: $message"}
-     }
+            if {![file exists $png]} {return [spectralClipboardStatus none "No clipboard text or image available."]}
+            if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed during image capture."}
+            if {![insertPhotoFile .t $png]} {error "Image insertion failed."}
+            spectralOrdinaryVerifyInsertion .t $snapshot "" 1
+        } message options]} {
+            if {[dict get $options -code]==0} {return $message}
+            return [spectralClipboardStatus incomplete "Image paste could not be verified. Review before saving."]
+        }
+        catch {ctext::linemapUpdate .t}
+        return [spectralClipboardStatus pasted "Pasted image; source and item count verified."]
+    }
 
-     ctext::linemapUpdate .t;
+    set previous $update_frozen
+    set completed 0
+    set matching $snapshot
+    set failed [catch {
+        try {
+            set update_frozen 1
+            catch {.t edit separator}
+            foreach target $targets item [dict get $capture items] {
+                if {[spectralEmbeddedPasteSnapshot .t] ne $matching} {error "Editor changed before paste target."}
+                .t mark set insert $target
+                set before [spectralEmbeddedPasteSnapshot .t]
+                if {![spectralOrdinarySameContent $matching $before] || [dict get $before pos] ne $target} {error "Editor changed during caret move."}
+                if {[dict get $item kind] eq "rich"} {
+                    # Recheck sidecars/style just before this attempt.
+                    spectralOrdinaryRichEvidence [dict get $item rich]
+                    spectralEmbeddedCheckStyle .t [dict get $item rich]
+                    hlt:restore .t [dict get $item rich] strictRestore clipboardInsert
+                } else {
+                    .t insert $target [dict get $item plain]
+                }
+                spectralOrdinaryVerifyInsertion .t $before [dict get $item plain] [dict get $item glyphs]
+                incr completed
+                set matching [spectralEmbeddedPasteSnapshot .t]
+            }
+            catch {.t edit separator}
+            catch {ctext::linemapUpdate .t}
+            if {[spectralEmbeddedPasteSnapshot .t] ne $matching} {error "Editor changed after paste."}
+        } finally {set update_frozen $previous}
+    }]
+    if {$failed} {
+        set ::spectral_last_ordinary_paste_recovery $capture
+        return [spectralClipboardStatus incomplete "Paste stopped after $completed verified insertion(s); the current insertion may be partial. No fallback ran. Review before saving; Edit > Recover last ordinary paste input retains the captured data." completed $completed]
+    }
+    return [spectralClipboardStatus pasted "Pasted; source and embedded item counts verified." completed $completed]
 }
+# END GUARDED ORDINARY TCL PASTE
 # Prefer plain text without changing the clipboard's HLT representation.
 bind .t <Control-Alt-v> {multi_paste 1; break}
 bind .t <Control-Alt-V> {multi_paste 1; break}
@@ -11426,18 +12591,39 @@ proc insert_line_numbers {} {
      .t edit separator;
    .t configure -autoseparators 1;
 }
-proc updateModifiedStatus {} {
+# Keep the synchronous repaint separate from legacy event pumping.
+# The protected SIP transaction may not run update, update idletasks,
+# callbacks or a nested event loop while proving a commit.
+proc paintModifiedStatus {} {
     global modified;
-    if {$modified} {
-            
-            .bottomFrame.toppos configure -background "orange";
-            .bottomFrame.position configure -background "orange";
-        } else {
-             .bottomFrame.toppos configure -background "green";
-             .bottomFrame.position configure -background "green";
-        }
-        update;
-    }
+    set color [expr {$modified ? "orange" : "green"}];
+    .bottomFrame.toppos configure -background $color;
+    .bottomFrame.position configure -background $color;
+}
+proc updateModifiedStatus {} {
+    paintModifiedStatus;
+    update;
+}
+# Local candidate adapter hook only, not a remotely accessible command.
+# Arguments are fixed by the trusted local lease: actual native Text,
+# named source and its exact app open generation. The candidate calls
+# this only after full note placement proof and rechecks rich evidence.
+proc spectralSipNoteDirtyEligible {w expectedPath expectedGeneration} {
+    global current_file saving suppress_modified_events suppress_clean_modified_events;
+    if {$w ne ".t.t" || ![winfo exists $w] || [winfo class $w] ne "Text" ||
+        $saving || $suppress_modified_events != 0 || $suppress_clean_modified_events ||
+        $current_file eq "" || [file normalize $current_file] ne $expectedPath} {return 0;}
+    if {[catch {::spectral_tk_source_guard::bindingGeneration $expectedPath} g] || $g ne $expectedGeneration} {return 0;}
+    return 1;
+}
+proc spectralMarkSipNoteDirty {w expectedPath expectedGeneration} {
+    global modified;
+    if {![spectralSipNoteDirtyEligible $w $expectedPath $expectedGeneration]} {return 0;}
+    set modified 1;
+    paintModifiedStatus;
+    # No event pump: the ordinary UI will paint on its next turn.
+    expr {$modified == 1 && [spectralSipNoteDirtyEligible $w $expectedPath $expectedGeneration]};
+}
 foreach acol {snow gainsboro linen bisque moccasin cornsilk ivory seashell honeydew azure lavender white black gray navy blue turquoise cyan aquamarine olive green chartreuse khaki goldenrod yellow gold goldenrod sienna peru burlywood beige wheat tan chocolate firebrick brown salmon orange coral tomato red pink violet maroon violet magenta violet plum orchid purple thistle} {
    .t tag configure "bg_$acol" -background $acol;
    .t tag configure "fg_$acol" -foreground $acol;
@@ -11980,12 +13166,7 @@ proc addAudioReadoutsOfNotes {} {
                      puts $msg1;
                     set pos $index
                     #puts "pos=$pos";
-                    set btn .t.[randString];
-                   .t window create "$pos + $count char" -create " button $btn  -image $play_image -command \"playMedia $fname\" -background #ccd3f7 -activebackground #a78737";
-                    after 1000 "setTooltip $btn $fname";
-                    after 2000 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"$fname\"\}";
-                    after 2000 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"$fname\"\}";
-                    set sound_filenames($btn) $fname;
+                    insertMediaFile .t "$pos + $count char" $fname;
 
                    } msg;
                    puts $msg;
@@ -14949,18 +16130,7 @@ proc readNumberAloud {textwidget pos} {
    } msg;
    
    
-   catch {
-     set btn $textwidget.[randString];
-   
-      $textwidget window create "$pos wordend" -create " button $btn  -image $play_image -command \"playMedia $fname.mp3\" -background #ccd3f7 -activebackground #a78737" ;
-    } msg;
-
-    after 200 "setTooltip $btn ${fname}.mp3" ;
-    set sound_filenames($btn) "${fname}.mp3" ;
-    after 300 "bind $btn <ButtonPress-3> \{showMediaMenu $btn \"${fname}.mp3\"\}";
-    after 300 "bind $btn <ButtonPress-2> \{showMediaMenu $btn \"${fname}.mp3\"\}";
-  
-   
+   catch {insertMediaFile $textwidget "$pos wordend" "${fname}.mp3"} msg;
 }
 
 
@@ -15436,7 +16606,7 @@ proc mergeWithFile {args} {
    set fname2 "$tmpdir/[uuid::uuid generate]";
    set fp [open $fname2 w];
    fconfigure $fp -encoding utf-8
-   set cont [.t get 1.0 end]
+   set cont [.t get 1.0 end-1c]
    puts -nonewline $fp $cont;
    close $fp;
    set difffile "$tmpdir/[uuid::uuid generate]";
@@ -16815,10 +17985,8 @@ catch { .bottomFrame.enforceRC insert end [registry get $regroot enforceRC] }
 
 
 proc edit {fname} {
-    openFile .t $fname;
-    global modified;
-    set modified 0;
-    return "";
+    # Open owns the verified/dirty state; don't clear it on cancellation.
+    return [openFile .t $fname];
 }
 
 proc save {} {
@@ -17266,103 +18434,162 @@ proc hl {id args} {
   puts $msg;
 }
 
-proc delline {regex} {
-
-    set lines {};
-    
-      set selranges [.t tag ranges sel];
-      foreach {start end} $selranges {
-         set first [lindex [split $start "."] 0];     
-         set last [lindex [split $end "."] 0]; 
-         for {set i $first} {$i <= $last} {incr i} {
-             set linecont [.t get $i.0 $i.end];
-             if {[regexp $regex $linecont]} {
-                 lappend lines $i;
-             }
-         }
-       }  
-    
-    set lines [lsort -integer -decreasing $lines];
-    foreach line $lines {
-        .t fastdelete "$line.0" "$line.end + 1c";
+# BEGIN GUARDED DIRECT DELETE
+# All non-yank deletes preserve the user's system clipboard. Bind the
+# editor and exact range capture, then use the same verified reverse
+# mutation and separate recoverable in-memory input as guarded cut.
+proc spectralCopyLastDirectDeleteRecovery {} {
+    if {![info exists ::spectral_last_direct_delete_recovery]} {
+        return [spectralClipboardStatus none "No direct deletion recovery is available."]
     }
+    set r $::spectral_last_direct_delete_recovery
+    if {[catch {
+        spectralClipboardWrite [dict get $r plain] [dict get $r rich] [dict get $r linewise]
+    }]} {return [spectralClipboardStatus refused "Recovery copy failed; deleted data remains in memory."]}
+    return [spectralClipboardStatus copied "Last direct deletion copied to clipboard."]
+}
+
+proc spectralDirectDelete {snapshot mode raw} {
+    if {[catch {
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed during planning."}
+        set captured [spectralClipboardCapture .t $mode $raw]
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed during capture."}
+    }]} {return [spectralClipboardStatus refused "Deletion could not be verified; nothing was deleted."]}
+    if {![llength [dict get $captured records]]} {return [spectralClipboardStatus none "No source or embedded items to delete."]}
+    return [spectralClipboardDeleteCaptured .t $captured direct]
+}
+
+# Logical rows touched by half-open selections, not the next row at
+# column zero, not Tk's terminal sentinel. Deduplicate rows before
+# making a plan (multiple selections may intersect the same line).
+proc spectralDirectSelectedRows {w} {
+    set rows {}
+    foreach range [spectralClipboardRanges $w] {
+        lassign $range start richEnd end
+        set first [lindex [split $start .] 0]
+        set last [lindex [split [$w index "$end - 1 char"] .] 0]
+        for {set row $first} {$row<=$last} {incr row} {
+            dict set rows $row 1
+            if {[dict size $rows]>100000} {error "Too many selected rows for deletion proof."}
+        }
+    }
+    return [lsort -integer [dict keys $rows]]
+}
+
+proc spectralDirectRows {w rows} {
+    set unique {}
+    foreach row $rows {
+        if {![regexp {^[1-9][0-9]{0,6}$} $row]} {error "Invalid line number."}
+        spectralQuickIndex $w $row start
+        dict set unique $row 1
+        if {[dict size $unique]>100000} {error "Too many rows for deletion proof."}
+    }
+    return [lsort -integer [dict keys $unique]]
+}
+
+proc spectralDirectLastRow {w} {
+    set row [lindex [split [$w index "end - 1 chars"] .] 0]
+    if {$row>100000} {error "Document exceeds bounded whole-line proof budget."}
+    return $row
+}
+
+# Adjacent whole lines form one range. This also keeps proof cost
+# bounded when a command deletes a long run of blank lines.
+proc spectralDirectLineRanges {w rows} {
+    set rows [spectralDirectRows $w $rows]
+    set result {};set first "";set last ""
+    foreach row $rows {
+        if {$first eq ""} {set first $row;set last $row;continue}
+        if {$row==$last+1} {set last $row;continue}
+        lappend result [spectralQuickIndex $w $first start] [spectralQuickIndex $w $last end]
+        set first $row;set last $row
+    }
+    if {$first ne ""} {lappend result [spectralQuickIndex $w $first start] [spectralQuickIndex $w $last end]}
+    if {[llength $result]>20000} {error "Too many independent deletion ranges."}
+    return $result
+}
+
+proc del {args} {
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        if {![llength $args] && [dict get $snapshot selection] ne ""} {
+            set mode selection;set raw {}
+        } else {
+            if {[llength $args]==1} {
+                set count [lindex $args 0]
+                if {$count eq "0"} {return [spectralClipboardStatus none "No lines requested."]}
+                if {![regexp {^[1-9][0-9]{0,5}$} $count]} {error "Expected positive direct delete count."}
+            }
+            set plan [spectralQuickRangePlan .t {*}$args]
+            set mode [dict get $plan mode];set raw [dict get $plan raw]
+        }
+    } message options]} {
+        if {[dict get $options -code]==0} {return $message}
+        return [spectralClipboardStatus refused "Invalid direct delete range; nothing was deleted."]
+    }
+    return [spectralDirectDelete $snapshot $mode $raw]
+}
+
+proc delline {regex} {
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        if {$regex eq ""} {error "Empty filter."}
+        regexp -- $regex ""
+        set matching {}
+        foreach row [spectralDirectSelectedRows .t] {
+            if {[regexp -- $regex [.t get "$row.0" "$row.end"]]} {lappend matching $row}
+        }
+        set raw [spectralDirectLineRanges .t $matching]
+    }]} {return [spectralClipboardStatus refused "Invalid line filter or editor; nothing was deleted."]}
+    return [spectralDirectDelete $snapshot linewise $raw]
 }
 
 proc dellines {args} {
-    set numargs [llength $args]; 
-    
-    if {$numargs == 0} {
-      set selranges [.t tag ranges sel];
-      set lines {};
-      foreach {start end} $selranges {
-         set first [lindex [split $start "."] 0];     
-         set last [lindex [split $end "."] 0]; 
-         for {set i $first} {$i <= $last} {incr i} {
-             if {[lsearch $lines $i] == -1} {
-                 lappend lines $i;
-             }
-         }
-         
-    }
-    set lines [lsort -integer -decreasing $lines];
-    foreach line $lines {
-        .t fastdelete "$line.0" "$line.end + 1c";
-    }
-  }  else {
-         foreach line $args {
-            .t fastdelete "$line.0" "$line.end + 1c";
-         }
-    }
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        if {[llength $args]} {set rows [spectralDirectRows .t $args]} else {set rows [spectralDirectSelectedRows .t]}
+        set raw [spectralDirectLineRanges .t $rows]
+    }]} {return [spectralClipboardStatus refused "Invalid line numbers or editor; nothing was deleted."]}
+    return [spectralDirectDelete $snapshot linewise $raw]
 }
 
 proc keeplines {args} {
-    set numargs [llength $args]; 
-    set lines {};
-    set lastline [lindex [split [.t index end] "."] 0]; 
-    for {set i 1} {$i <= $lastline} {incr i} {
-        lappend lines $i;
-    }
-    if {$numargs == 0} {
-       set selranges [.t tag ranges sel];
-
-       foreach {start end} $selranges {
-         set first [lindex [split $start "."] 0];     
-         set last [lindex [split $end "."] 0]; 
-         for {set i $first} {$i <= $last} {incr i} {
-            lremove lines $i; 
-          }
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        if {[llength $args]} {set keep [spectralDirectRows .t $args]} else {set keep [spectralDirectSelectedRows .t]}
+        if {![llength $keep]} {error "No lines selected to retain."}
+        set lookup {}
+        foreach row $keep {dict set lookup $row 1}
+        set remove {}
+        set last [spectralDirectLastRow .t]
+        for {set row 1} {$row<=$last} {incr row} {
+            if {![dict exists $lookup $row]} {lappend remove $row}
         }
-        set lines [lsort -integer -decreasing $lines];
-        foreach line $lines {
-           .t fastdelete "$line.0" "$line.end + 1c";
-        }
-    } else {
-         foreach line $args {
-             lremove lines $line;
-         }
-
-         foreach line $lines {
-            .t fastdelete "$line.0" "$line.end + 1c";
-         }
-    }
-
+        set raw [spectralDirectLineRanges .t $remove]
+    }]} {return [spectralClipboardStatus refused "Specify or select the lines to retain; nothing was deleted."]}
+    return [spectralDirectDelete $snapshot linewise $raw]
 }
-
 
 proc delete_empty_lines {} {
-    set lines {};
-    set lastline [lindex [split [.t index "end - 1 char"] "."] 0];
-    for {set i 1} {$i <= $lastline} {incr i} {
-        set linecont [.t get "$i.0" "$i.end"];
-        if {[regexp {^\s*$} $linecont]} {
-            lappend lines $i;
+    if {[catch {
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        set remove {};set skipped 0
+        set last [spectralDirectLastRow .t]
+        for {set row 1} {$row<=$last} {incr row} {
+            if {![regexp {^\s*$} [.t get "$row.0" "$row.end"]]} continue
+            # A source-empty line can contain human annotations. It is
+            # not an empty editor line, so retain it.
+            if {[llength [spectralClipboardGlyphIdentity .t "$row.0" "$row.end"]]} {incr skipped;continue}
+            lappend remove $row
         }
-    }
-    set lines [lsort -integer -decreasing $lines];
-    foreach line $lines {
-        .t fastdelete "$line.0" "$line.end + 1c";
-    }
+        set raw [spectralDirectLineRanges .t $remove]
+    }]} {return [spectralClipboardStatus refused "Empty-line deletion could not be verified; nothing was deleted."]}
+    set result [spectralDirectDelete $snapshot linewise $raw]
+    if {$skipped} {catch {addToStatus "Retained $skipped source-empty line(s) containing rich items."}}
+    dict set result skipped $skipped
+    return $result
 }
+# END GUARDED DIRECT DELETE
 
 
 proc block_color_resolve_color {color_spec} {
@@ -17473,36 +18700,6 @@ proc block_color {color_spec regexes {start_linenum 1} {end_linenum end}} {
 
 
 
-proc del {args} {
- catch {
-  set numargs [llength $args];
-  set curline [expr int([.t index insert])];
-  if {$numargs == 0} {
-      if {[hasSelection]} {
-          set selranges [.t tag ranges sel];
-          foreach {start end} $selranges {
-              .t fastdelete $start $end;
-           }
-      } else {
-         .t fastdelete $curline.0 "$curline.end + 1c";
-      }
-  } elseif {$numargs == 1} {
-      .t fastdelete $curline.0 [expr "$curline + ($args)"].0;
-  } else {
-      foreach {start end} $args {
-        if {[string first $start "."] == -1} {
-            set start "$start.0"
-        }
-        if {[string first $end "."] == -1} {
-            set end "$end.end + 1 char"
-        }
-        .t fastdelete $start $end;
-      }
-    }
- } msg;
-  puts $msg;
-}
-
 proc set_bg {color} {
     global default_background;
     .t configure -background $color;
@@ -17521,178 +18718,207 @@ proc u {} {
     incr sepdepth -1;
 }
 
-proc p {} {
-    set clp [clipboard get -type STRING];
-    if {$clp == ""} {return;}
-    set lastchar [string index $clp end-1];
-    set pos [.t index insert];
-    
-    if {$lastchar == "\n"} {
-      set pos [.t index "$pos lineend"];
-      .t mark set insert $pos;
-      set pos2 [.t index "$pos + 1 char"];
-      if {$pos2 == $pos} {
-          .t insert [.t index insert] "\n";
-      } else {
-          .t mark set insert $pos2;
-      }
-      
+# BEGIN GUARDED QUICK CLIPBOARD
+# A native index is never a decimal number. Accept only canonical
+# row.column / row.end, whole-line integers, or literal end. Complete
+# line endpoints include the real source newline but not Tk's sentinel.
+proc spectralQuickIndex {w token endpoint} {
+    set last [$w index "end - 1 chars"]
+    if {$token eq "end"} {return $last}
+    if {[regexp {^([1-9][0-9]{0,6})$} $token -> row]} {
+        if {[$w index "$row.0"] ne "$row.0" || [$w compare "$row.0" > $last]} {error "Line outside document."}
+        if {$endpoint eq "start"} {return "$row.0"}
+        set e [$w index "$row.end"]
+        if {[$w compare $e < $last]} {return [$w index "$e + 1 char"]}
+        return $last
     }
-    pasteSingleSelection;
+    if {![regexp {^([1-9][0-9]{0,6})\.(0|[1-9][0-9]{0,6}|end)$} $token -> row col]} {
+        error "Unsupported line/column syntax."
+    }
+    set index [$w index $token]
+    if {[lindex [split $index .] 0] ne $row || ($col ne "end" && $index ne $token) || [$w compare $index > $last]} {
+        error "Index outside document."
+    }
+    return $index
 }
 
-proc pn {n} {
-    set clp [clipboard get -type STRING];
-    set lastchar [string index $clp end-1];
-    set pos [.t index insert];
-    
-    if {$lastchar == "\n"} {
-      set pos [.t index "$pos lineend"];
-      .t mark set insert $pos;
-      set pos2 [.t index "$pos + 1 char"];
-      if {$pos2 == $pos} {
-          .t insert [.t index insert] "\n";
-      } else {
-          .t mark set insert $pos2;
-      }
-      
-    }
-    for {set i 0} {$i < $n} {incr i} {
-        pasteSingleSelection;
-    }
-}
-
-proc yp {args} {
-    yy;
-    if {[llength $args]} {
-      foreach x $args {
-        pn $x; 
-      }
+proc spectralQuickRangePlan {w args} {
+    if {![winfo exists $w]} {error "Editor unavailable."}
+    set caret [$w index insert]
+    if {![regexp {^([1-9][0-9]*)\.[0-9]+$} $caret -> row]} {error "Invalid caret."}
+    set n [llength $args]
+    set raw {}; set mode linewise
+    if {$n<=1} {
+        if {$n==0} {set count 1} else {set count [lindex $args 0]}
+        if {![regexp {^(0|-?[1-9][0-9]{0,5})$} $count]} {error "Invalid line count."}
+        if {$count>=0} {
+            set first $row
+            set final [expr {$row+max(1,$count)-1}]
+        } else {
+            set first [expr {$row+$count}]
+            set final $row
+        }
+        lappend raw [spectralQuickIndex $w $first start] [spectralQuickIndex $w $final end]
     } else {
-        p;
+        if {$n%2 || $n>256} {error "Expected bounded start/end pairs."}
+        set linePairs 0;set charPairs 0
+        foreach {a b} $args {
+            if {[regexp {^[1-9][0-9]{0,6}$} $a] && [regexp {^[1-9][0-9]{0,6}$} $b]} {
+                incr linePairs
+            } else {incr charPairs}
+            set start [spectralQuickIndex $w $a start]
+            set end [spectralQuickIndex $w $b end]
+            if {[$w compare $start >= $end]} {error "Empty or reversed explicit range."}
+            lappend raw $start $end
+        }
+        if {$linePairs && $charPairs} {error "Do not mix linewise and character ranges in one clipboard command."}
+        if {$charPairs} {set mode explicit}
     }
-}
-proc yy {args} {
- catch {
-  set numargs [llength $args];
-  set curline [expr int([.t index insert])];
-  set start NA;
-  set end NA;
-  set items {};
-  clipboard clear;
-  #puts stderr $numargs;
-  if {$numargs == 0} {
-          set start $curline.0;
-          set end "$curline.end + 1c";
-
-          set items [hlt:save .t $start $end]
-          clipboard append -type STRING [.t get $start $end];
-          clipboard append -type STRING "\n";
-          clipboard append -type HLT $items;
-          #puts stderr $items;
-          #.t delete $start $end;
-          
-  } elseif {$numargs == 1} {
-      if {$args > 0} {
-          set start $curline.0;
-          set end [expr "$curline + ($args)"].0;
-      } else {
-          set start [expr "$curline + ($args)"].0;;
-          set end [expr "$curline + 1"].0;
-      }
-
-      #puts stderr "copy range = $start $end" 
-      set items [hlt:save .t $start $end]
-      clipboard append -type STRING [.t get $start $end];
-      clipboard append -type HLT $items;
-      clipboard append -type STRING "\n";
-          #puts stderr $items;
-      #.t delete $start $end;
-
-  } else {
-      foreach {start end} $args {
-        if {[string first $start "."] == -1} {
-            set start "$start.0"
-        }
-        if {[string first $end "."] == -1} {
-            set end "$end.end + 1 char"
-        }
-        set saved [hlt:save .t $start $end];
-        foreach  item $saved {
-           lappend items $item;
-        }
-        clipboard append -type STRING [.t get $start $end];
-        clipboard append -type STRING "\n";
-        #break;
-      }
-      
-      clipboard append -type HLT $items;
-    }
- } msg;
-  puts $msg;
+    # Check range order and overlap before touching clipboard or selection.
+    spectralClipboardRanges $w $mode $raw
+    return [dict create caret $caret mode $mode raw $raw]
 }
 
-
-proc dd {args} {
- catch {
-  set numargs [llength $args];
-  set curline [expr int([.t index insert])];
-  set start NA;
-  set end NA;
-  clipboard clear;
-  if {$numargs == 0} {
-          set start $curline.0;
-          set end "$curline.end + 1c";
-
-          set items [hlt:save .t $start $end]
-          clipboard append -type STRING [.t get $start $end];
-          clipboard append -type STRING "\n";
-          clipboard append -type HLT $items;
-          .t delete $start $end;
-          
-  } elseif {$numargs == 1} {
-
-      if {$args > 0} {
-           set start $curline.0;
-           set end [expr "$curline + ($args)"].0;
-      } else {
-           set start [expr "$curline + ($args)"].0;;
-           set end [expr "$curline + 1"].0;
-      }
-
-      
-      set items [hlt:save .t $start $end]
-      clipboard append -type STRING [.t get $start $end];
-      clipboard append -type STRING "\n";
-      clipboard append -type HLT $items;
-      .t delete $start $end;
-
-  } else {
-
-      set items {};
-      foreach {start end} $args {
-        if {[string first $start "."] == -1} {
-            set start "$start.0"
-        }
-        if {[string first $end "."] == -1} {
-            set end "$end.end + 1 char"
-        }
-        set saved [hlt:save .t $start $end];
-        foreach item $saved {
-           lappend items $item;
-        }
-        clipboard append -type STRING [.t get $start $end];
-        .t delete $start $end;
-        break;
-       
-      }
-      clipboard append -type STRING "\n";
-      clipboard append -type HLT $items;
+proc spectralQuickYank {docut args} {
+    if {[catch {set plan [spectralQuickRangePlan .t {*}$args]}]} {
+        return [spectralClipboardStatus refused "Invalid or overlapping line/character ranges; nothing was copied or deleted."]
     }
- } msg;
-  #puts stderr $msg;
+    return [spectralClipboardTransfer .t [dict get $plan mode] [dict get $plan raw] $docut [dict get $plan caret]]
 }
 
+proc yy {args} {return [spectralQuickYank "" {*}$args]}
+proc dd {args} {return [spectralQuickYank cut {*}$args]}
+
+# Ordinary Ctrl+V must ignore linewise intent. Only quick p/pn consult
+# the local exact clipboard binding, verified marker, HLT and STRING.
+proc spectralQuickRead {} {
+    set capture [spectralOrdinaryRead]
+    if {[dict get $capture kind] eq "none"} {return $capture}
+    set local [expr {[info exists ::spectral_linewise_clipboard] &&
+        [dict get $capture kind] eq "rich" &&
+        [dict get $capture raw] eq [dict get $::spectral_linewise_clipboard rich]}]
+    if {[catch {clipboard get -type SPECTRAL_LINEWISE} marker]} {
+        if {$local} {error "Linewise clipboard marker could not be verified; use Ctrl+V for caret paste."}
+        dict set capture linewise 0
+        return $capture
+    }
+    if {!$local || $marker ne [dict get $::spectral_linewise_clipboard marker] ||
+        [clipboard get -type STRING] ne [dict get $::spectral_linewise_clipboard plain] ||
+        [clipboard get -type SPECTRAL_LINEWISE] ne $marker} {
+        error "Unverified linewise clipboard; use Ctrl+V for caret paste."
+    }
+    dict set capture linewise 1
+    return $capture
+}
+
+proc spectralQuickCount {n} {
+    if {![regexp {^[1-9][0-9]{0,2}$} $n] || $n>128} {error "Repeat count must be 1–128."}
+    return $n
+}
+
+# Build one bounded literal insertion rather than preparing the document
+# with an unverified newline or reading clipboard again on each repeat.
+proc spectralQuickPastePlan {w snapshot capture n} {
+    set target [dict get $snapshot pos]
+    set items [dict get $capture items]
+    set linewise [dict get $capture linewise]
+    if {[dict get $capture kind] eq "none"} {error "Nothing to paste."}
+    if {[llength $items]!=1} {
+        if {$n!=1 || $linewise} {error "Repeat multi-row clipboard at separate carets."}
+        return [dict create target $target capture $capture]
+    }
+    set item [lindex $items 0]
+    set plain [dict get $item plain]
+    set prefix "";set suffix "";set between ""
+    if {$linewise} {
+        set row [lindex [split $target .] 0]
+        set last [$w index "end - 1 chars"]
+        set e [$w index "$row.end"]
+        if {[$w compare $e < $last]} {
+            set target [$w index "$e + 1 char"]
+        } else {
+            set target $last
+            if {[$w compare $last > 1.0]} {set prefix "\n"}
+        }
+        # A source line with no final LF stays byte-exact in clipboard.
+        # When inserted before existing content or repeated, explicitly
+        # add the necessary separator within the same reviewed write.
+        if {[string index $plain end] ne "\n"} {
+            if {[$w compare $target < $last]} {set suffix "\n"}
+            set between "\n"
+        }
+    }
+    if {[string bytelength [dict get $capture raw]]*$n+2*$n>16777216} {error "Repeat exceeds clipboard proof budget."}
+    if {[dict get $item kind] eq "plain"} {
+        set result $prefix
+        for {set i 0} {$i<$n} {incr i} {
+            if {$i} {append result $between}
+            append result $plain
+        }
+        append result $suffix
+        return [dict create target $target capture [spectralOrdinaryPlain $result]]
+    }
+    set rich {}
+    if {$prefix ne ""} {lappend rich T $prefix}
+    for {set i 0} {$i<$n} {incr i} {
+        if {$i && $between ne ""} {lappend rich T $between}
+        lappend rich {*}[dict get $item rich]
+    }
+    if {$suffix ne ""} {lappend rich T $suffix}
+    set planned [spectralOrdinaryDecode $rich]
+    if {[llength [dict get $planned items]]!=1} {error "Quick paste did not produce one insertion."}
+    return [dict create target $target capture $planned]
+}
+
+proc spectralQuickPaste {n} {
+    if {[catch {
+        set n [spectralQuickCount $n]
+        set snapshot [spectralEmbeddedPasteSnapshot .t]
+        set capture [spectralQuickRead]
+        if {[dict get $capture kind] eq "none"} {return [spectralClipboardStatus none "No clipboard text/rich content available."]}
+        set plan [spectralQuickPastePlan .t $snapshot $capture $n]
+        set planned [dict get $plan capture]
+        set styles {}
+        foreach item [dict get $planned items] {
+            if {[dict get $item kind] eq "rich"} {
+                spectralEmbeddedCheckStyle .t [dict get $item rich]
+                lappend styles {*}[dict get $item rich]
+            }
+        }
+        if {[llength $styles]} {
+            spectralEmbeddedCheckStyle .t $styles
+            if {[info exists ::global_tagsonly] && $::global_tagsonly} {error "Tag-only mode is active."}
+        }
+        if {[spectralEmbeddedPasteSnapshot .t] ne $snapshot} {error "Editor changed while preparing quick paste."}
+        set target [dict get $plan target]
+        .t mark set insert $target
+        set moved [spectralEmbeddedPasteSnapshot .t]
+        if {![spectralOrdinarySameContent $snapshot $moved] || [dict get $moved pos] ne $target} {error "Editor changed while positioning paste."}
+    } message options]} {
+        if {[dict get $options -code]==0} {return $message}
+        return [spectralClipboardStatus refused "Quick paste input, linewise intent or destination could not be verified; nothing was inserted. Use Ctrl+V for caret paste."]
+    }
+    set result [pasteSingleSelection 0 $planned]
+    if {[dict get $result status] eq "incomplete"} {
+        # Recover the original captured clipboard, not repeated text or
+        # line separators manufactured by the intentional paste plan.
+        set ::spectral_last_ordinary_paste_recovery $capture
+    }
+    return $result
+}
+
+proc p {} {return [spectralQuickPaste 1]}
+proc pn {n} {return [spectralQuickPaste $n]}
+proc yp {args} {
+    if {[catch {
+        if {[llength $args]>1} {error "Expected one repeat count."}
+        if {[llength $args]} {set n [spectralQuickCount [lindex $args 0]]} else {set n 1}
+    }]} {return [spectralClipboardStatus refused "Invalid repeat count; nothing was copied or pasted."]}
+    set result [yy]
+    if {[dict get $result status] ne "copied"} {return $result}
+    return [spectralQuickPaste $n]
+}
+# END GUARDED QUICK CLIPBOARD
 
 proc / {args} {
    [.searchFrame.search6 component entry] delete 0 end;
@@ -17938,14 +19164,14 @@ proc check_for_file_modification {} {
                 if {$modified} {
                     set result1 [tk_messageBox -title "Save changes?"  -message "Save current changes to a file before reload?" -icon question -type yesno];            
                     if {$result1 == "yes"} {
-                        saveFileAs .t;
+                        if {![saveFileAs .t]} {return;}
                     }
                 }
                 
                 # Save the old position
                 set oldpos [.t index insert];
                 # Load the file 
-                openFile .t $file_to_reload; 
+                if {![openFile .t $file_to_reload]} {return;}
                 # Set the insert cursor to the old position
                 catch {
                     .t mark set insert $oldpos;
@@ -19904,7 +21130,7 @@ proc cmdhelp_doc_map {} {
         hlt:save {UI And Session} {Save highlight/tag state.}
         hlt:restore {UI And Session} {Restore highlight/tag state.}
         spectral_script {UI And Session} {Run a Spectral script.}
-        startCmdServer {UI And Session} {Start a loopback Tcl command server: startCmdServer 32124.}
+        startCmdServer {UI And Session} {UNSAFE legacy prototype: arbitrary Tcl evaluation on loopback. Local native warning must be accepted: startCmdServer 32124. One temporary listener; expires after 10 minutes. Prefer authenticated SIP/1.}
         stopCmdServer {UI And Session} {Stop a Tcl command server and its connections: stopCmdServer 32124.}
         load_plugin {UI And Session} {Load a plugin.}
         set_spectral_subfolder {UI And Session} {Set the Spectral subfolder.}
@@ -21421,18 +22647,66 @@ proc refont_tree { path } {
 refont_tree .
 
 set play_image [image create photo -file "$installdir/wbin/play.png"]
+# Arbitrary tooltip text is stored locally, never concatenated
+# into a Tk binding script (which expands percent substitutions)
+# or delayed Tcl command. Generations prevent stale timer delivery
+# to a destroyed or recycled widget path.
+namespace eval ::spectral_tooltip {
+    variable text;
+    variable epoch;
+    variable timer;
+    variable serial;
+    if {![info exists serial]} {set serial 0;}
+    array set text {};
+    array set epoch {};
+    array set timer {};
+}
+proc ::spectral_tooltip::hide {widget} {
+    catch {destroy $widget.tooltip};
+    catch {.t tag remove tempsel 1.0 end};
+}
+proc ::spectral_tooltip::forget {widget} {
+    variable text;variable epoch;variable timer;
+    if {[info exists timer($widget)]} {
+        catch {after cancel $timer($widget)};
+        unset timer($widget);
+    }
+    unset -nocomplain text($widget) epoch($widget);
+    hide $widget;
+}
+proc ::spectral_tooltip::schedule {widget action} {
+    variable text;variable epoch;variable timer;variable serial;
+    if {$action ni {show hide} || ![info exists text($widget)] || ![winfo exists $widget]} {return;}
+    if {[info exists timer($widget)]} {catch {after cancel $timer($widget)};}
+    set epoch($widget) [incr serial];
+    set timer($widget) [after 500 [list ::spectral_tooltip::deliver $widget $epoch($widget) $action]];
+}
+proc ::spectral_tooltip::deliver {widget generation action} {
+    variable text;variable epoch;variable timer;
+    if {![info exists epoch($widget)] || $epoch($widget) ne $generation ||
+        ![info exists text($widget)] || ![winfo exists $widget]} {return;}
+    unset -nocomplain timer($widget) epoch($widget);
+    if {$action eq "show"} {showTooltip $widget $text($widget);} elseif {$action eq "hide"} {hide $widget;}
+}
 proc setTooltip {widget text} {
-        if { $text != "" } {
-                
-                # 2) Adjusted timings and added key and button bindings. These seem to
-                # make artifacts tolerably rare.
-                bind $widget <Any-Enter>    [list after 500 " showTooltip %W $text"]
-                bind $widget <Any-Leave>    [list after 500 "catch  {destroy %W.tooltip};.t tag remove tempsel 1.0 end"]
-                bind $widget <Any-KeyPress> [list after 500 "catch {destroy %W.tooltip};.t tag remove tempsel 1.0 end"]
-                bind $widget <Any-Button>   [list after 500 "catch {destroy %W.tooltip}; .t tag remove tempsel 1.0 end"]
-        }
- }
- 
+    if {![winfo exists $widget]} {return;}
+    if {$text eq ""} {::spectral_tooltip::forget $widget;return;}
+    if {[info exists ::spectral_tooltip::timer($widget)]} {
+        catch {after cancel $::spectral_tooltip::timer($widget)};
+        unset ::spectral_tooltip::timer($widget);
+    }
+    unset -nocomplain ::spectral_tooltip::epoch($widget);
+    set ::spectral_tooltip::text($widget) $text;
+    bind $widget <Any-Enter> {::spectral_tooltip::schedule %W show};
+    foreach event {<Any-Leave> <Any-KeyPress> <Any-Button>} {
+        bind $widget $event {::spectral_tooltip::schedule %W hide};
+    }
+    # Preserve any existing destroy handlers, add ours once per widget.
+    if {[string first {::spectral_tooltip::forget %W} [bind $widget <Destroy>]]<0} {
+        bind $widget <Destroy> {+::spectral_tooltip::forget %W};
+    }
+}
+
  set global_show_tooltip 0;
  proc show_tooltip {show} {
      global global_show_tooltip;
@@ -21465,7 +22739,7 @@ proc setTooltip {widget text} {
                 }
                 if {$global_show_tooltip}  {
                   catch {
-                   set text [read_file_contents $text]
+                   set text [read_file_contents [file normalize $text]]
                    regsub -all {[\n\r]} $text " " text;
                   }
                 }

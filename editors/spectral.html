@@ -152,7 +152,8 @@
     <button id="toggleCursorModeBtn" onclick="toggleCursorInsertMode()" title="Add cursors to selection or interactively add cursors">🖱 Add n-Cursors</button>
     <button onclick="clearAllCursors()" title="Clear all cursors">❌ Clear n-Cursors</button>
     <button onclick="alignWithCursors()" id="alignWithCursorsBtn" style="font-size: 0.8em; padding: 2px 6px;">Align /w Cursors ⬅️</button>
-   <button onclick="sanitizeHtml()" title="Sanitize">🧼</button>
+   <button onclick="sanitizeHtml()" title="Guarded source-preserving line-break normalization (not security sanitization)">🧼 Normalize</button>
+   <button onclick="copyEmailPresentationHtml()" title="Copy presentation-only email HTML as literal markup; does not change source">Email HTML</button>
         <button onclick="help()" title="Help screen">❓ Help</button>
         
     </div>
@@ -5082,6 +5083,81 @@ function popup(txt, popupid)
 }
 
 
+function spectralMediaNodes(root) {
+    const selector = 'img, picture, svg, audio, video, .spectral-attachment';
+    return Array.from(root.querySelectorAll(selector)).filter(node =>
+        !node.parentElement?.closest(selector + ', button, .image-button-reveal'));
+}
+
+function giveNewSpectralMediaId(node, root, used = null) {
+    // Only new root-level media records; never change an authored ID,
+    // including SVG roots and references inside the artwork.
+    if (node.id) return node.id;
+    if (!used) {
+        used = spectralNoteIdSet(root);
+        for (const id of spectralNoteIdSet(node)) used.add(id);
+    }
+    const id = freshSpectralNoteId(used, 'spectral-media-');
+    if (id) node.id = id;
+    return id;
+}
+
+function identifyInsertedSpectralMedia(fragment, root, previous = null) {
+    const used = spectralNoteIdSet(root);
+    for (const id of spectralNoteIdSet(fragment)) used.add(id);
+    for (const node of spectralMediaNodes(fragment)) {
+        if (previous && previous.has(node)) continue;
+        // Copies with IDs can be referenced by rich links or styles.
+        // Keep them intact; the semantic reviewer flags duplicate IDs.
+        giveNewSpectralMediaId(node, root, used);
+    }
+}
+
+function spectralNoteNodes(root) {
+    return Array.from(root.querySelectorAll('button.note-button, button[data-message], button[onclick*="showText"]'));
+}
+
+function freshSpectralNoteId(used, prefix = 'spectral-note-') {
+    // getRandomValues works on local/offline documents as well as webviews.
+    // Never fall back to weak/time-derived identities or overwrite a
+    // custom ID. If randomness is unavailable, leave the note anonymous.
+    try {
+        for (let attempt = 0; attempt < 32; attempt++) {
+            const bytes = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            const id = prefix + Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
+            if (!used.has(id)) { used.add(id); return id; }
+        }
+    } catch (_) { /* legacy browser: anonymous note remains usable */ }
+    return null;
+}
+
+function spectralNoteIdSet(root) {
+    return new Set(Array.from(root.querySelectorAll('[id]'), node => node.id).filter(Boolean));
+}
+
+function giveNewSpectralNoteId(button, root) {
+    if (button.id) return button.id;
+    const id = freshSpectralNoteId(spectralNoteIdSet(root));
+    if (id) button.id = id;
+    return id;
+}
+
+function refreshInsertedSpectralNotes(fragment, root, previous = null) {
+    const used = spectralNoteIdSet(root);
+    for (const id of spectralNoteIdSet(fragment)) used.add(id);
+    for (const button of spectralNoteNodes(fragment)) {
+        if (previous && previous.has(button)) continue;
+        // A copied generated note is a new record. Preserve all authored
+        // non-generated IDs, even if ambiguous; the merge reviewer will
+        // explicitly flag duplicates. Never modify old saved notes.
+        if (button.id && !/^spectral-note-[0-9a-f]{32}$/.test(button.id)) continue;
+        const id = freshSpectralNoteId(used);
+        if (id) button.id = id;
+        else button.removeAttribute('id');
+    }
+}
+
 function createMessageButton(label, base64Message) {
     
     const editor = document.getElementById('editor');
@@ -5098,10 +5174,11 @@ function createMessageButton(label, base64Message) {
     btn.setAttribute('data-message', base64Message);
     btn.setAttribute("onclick", 'noteButtonClickHandler(event)');
     btn.setAttribute("class", "note-button");
-    
+    giveNewSpectralNoteId(btn, editor);
 
     btn.onclick = noteButtonClickHandler;
 
+    range.collapse(false);
     range.insertNode(btn);
 
 
@@ -5315,6 +5392,8 @@ function insertHtmlAtSavedRange(html) {
         return;
     }
     const fragment = document.createRange().createContextualFragment(html);
+    refreshInsertedSpectralNotes(fragment, document.getElementById('editor'));
+    identifyInsertedSpectralMedia(fragment, document.getElementById('editor'));
     const range = savedEditorRange.cloneRange();
     range.deleteContents();
     range.insertNode(fragment);
@@ -7844,6 +7923,8 @@ function commandHelpSections() {
                 ['keeplines()', 'Keep only lines containing cursors.'],
                 ['dellines()', 'Delete lines containing cursors.'],
                 ['delete_empty_lines()', 'Delete lines whose rendered text is only whitespace, while keeping media/control-only lines.'],
+                ['sanitizeHtml()', 'Guarded line-break normalization; refuses source or rich changes. Not a security sanitizer.'],
+                ['copyEmailPresentationHtml()', 'Copy presentation-only HTML markup as literal text; never changes the editor.'],
                 ['normalizeEditorDom()', 'Lightly clean editor DOM after span-heavy edits without full HTML reparse.'],
                 ['keeplinesWithHighlights()', 'Keep only lines containing highlight spans.'],
                 ['dellinesWithHighlights()', 'Delete lines containing highlight spans.']
@@ -7973,6 +8054,7 @@ function insertNodeAtCursor(node) {
         return;
     }
 
+    giveNewSpectralMediaId(node, editor);
     range.collapse(false);
     range.insertNode(node);
 }
@@ -8331,44 +8413,132 @@ function xlink(optionalUrl = null) {
 document.getElementById('editor').addEventListener('copy', copyHandler);
 
 function copyHandler(e) {
-    e.preventDefault(); // block default copy
-    setStatus("Copying to clipboard");
-
-    const selection = window.getSelection();
-    if (selection.isCollapsed) return;
-
-    const range = selection.getRangeAt(0);
-    const container = document.createElement('div');
-    container.appendChild(range.cloneContents());
-    
-    // Optional: Clean up & preserve note buttons
-    container.querySelectorAll('.note-button').forEach(btn => {
-        // Serialize data-message as an attribute (won't be stripped if included cleanly)
-        btn.setAttribute('data-message', btn.dataset.message);
-    });
-    
-    // Process anchor tags with onclick
-    container.querySelectorAll('a[onclick]').forEach(anchor => {
-        const onclick = anchor.getAttribute('onclick');
-        const match = onclick?.match(/selectText\(['"](.+?)['"]\)/);
-        if (match) {
-            anchor.setAttribute('data-select-id', match[1]);
-        }
-        anchor.removeAttribute('onclick'); // remove the JS inline
-    });
-
-    // HTML version for pasting to HTML-aware apps (email, Word, etc.)
-    const html = postProcessForEmail(container.innerHTML);
-
-    // Text version for plain text pasting
-    const plainText = extractTextWithNewlines(container);
-
-    e.clipboardData.setData('text/html', html);
-    e.clipboardData.setData('text/plain', plainText);
-    
-
+    const selection=window.getSelection(),root=document.getElementById('editor');
+    if(!selection||selection.isCollapsed||!selection.rangeCount||!e.clipboardData)return;
+    const range=selection.getRangeAt(0);
+    if(!root.contains(range.commonAncestorContainer))return;
+    e.preventDefault();
+    try{
+        const copy=prepareSourceClipboardCopy(range,root);
+        if(!copy){setStatus('No complete source or explanation selected; copy note prose from its popup.');return;}
+        e.clipboardData.setData('text/html',copy.html);
+        e.clipboardData.setData('text/plain',copy.plainText);
+        setStatus('Copied selected Spectral content.');
+    }catch(error){setStatus('Clipboard copy refused: '+error.message);}
 }
 
+// BEGIN SHARED SOURCE CLIPBOARD
+// Keep the plain clipboard flavour compiler-facing. Rich HTML stays intact.
+// This selector is the same exclusion policy as getPlainText; it also
+// excludes temporary editor markers. Do not infer from contenteditable.
+function sourceExcludedSelector() {
+    return 'svg, img, picture, audio, video, canvas, object, embed, iframe, ' +
+        'button, .note-button, .image-button-reveal, .spectral-attachment, ' +
+        '.cursor, .cursor-marker, .line-number';
+}
+
+function stripSourceExcludedNodes(root) {
+    root.querySelectorAll(sourceExcludedSelector()).forEach(node => node.remove());
+}
+
+function sourceExcludedAncestor(node, root) {
+    let outermost = null;
+    for (let current = node; current && current !== root; current = current.parentNode) {
+        if (current.nodeType === Node.ELEMENT_NODE && current.matches(sourceExcludedSelector())) {
+            outermost = current;
+        }
+    }
+    return outermost;
+}
+
+function sourceClipboardTreeText(node) {
+    let result = '';
+    for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+            result += child.textContent;
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+            const tag = child.tagName.toUpperCase();
+            if (tag === 'BR') result += '\n';
+            else if (['P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'].includes(tag)) {
+                result += sourceClipboardTreeText(child) + '\n';
+            } else if (tag === 'TR') {
+                result += sourceClipboardTreeText(child).replace(/\t+$/, '') + '\n';
+            } else if (tag === 'TD' || tag === 'TH') {
+                result += sourceClipboardTreeText(child) + '\t';
+            } else result += sourceClipboardTreeText(child);
+        }
+    }
+    return result;
+}
+
+function sourceClipboardContent(range, root) {
+    // A Range clone alone can orphan a selected SVG/attachment label. Use
+    // the same adjusted boundaries for BOTH clipboard MIME flavours.
+    const start = sourceExcludedAncestor(range.startContainer, root);
+    const end = sourceExcludedAncestor(range.endContainer, root);
+    if (start && start === end) return {fragment:null,plainText:''};
+    const selected = range.cloneRange();
+    if (start) selected.setStartAfter(start);
+    if (end) selected.setEndBefore(end);
+    if (selected.collapsed) return {fragment:null,plainText:''};
+    const fragment = selected.cloneContents();
+    fragment.querySelectorAll('.cursor, .cursor-marker, .line-number').forEach(node => {
+        // An SVG may use the same class name for its own artwork.
+        if(!sourceExcludedAncestor(node.parentNode,fragment))node.remove();
+    });
+    const sourceOnly = fragment.cloneNode(true);
+    stripSourceExcludedNodes(sourceOnly);
+    // A visible DOM projection, not inaccessible original on-disk bytes.
+    return {fragment,plainText:sourceClipboardTreeText(sourceOnly).replace(/\r\n|\r/g, '\n')};
+}
+
+function sourceClipboardText(range, root) {
+    return sourceClipboardContent(range, root).plainText;
+}
+
+function prepareSourceClipboardCopy(range, root) {
+    const {fragment,plainText}=sourceClipboardContent(range,root);
+    if(!fragment)return null;
+    const container=document.createElement('div');
+    container.appendChild(fragment);
+    container.querySelectorAll('.note-button').forEach(button=>{
+        if(button.dataset.message)button.setAttribute('data-message',button.dataset.message);
+    });
+    container.querySelectorAll('a[onclick]').forEach(anchor=>{
+        const match=(anchor.getAttribute('onclick')||'').match(/selectText\(['"]([^'"]+)['"]\)/);
+        if(match)anchor.setAttribute('data-select-id',match[1]);
+        anchor.removeAttribute('onclick');
+    });
+    const html=container.innerHTML;
+    const parsed=document.createElement('template');
+    parsed.innerHTML=html; // inert serialization round trip, no script execution
+    const proof=parsed.content.cloneNode(true);
+    stripSourceExcludedNodes(proof);
+    if(sourceClipboardTreeText(proof).replace(/\r\n|\r/g,'\n')!==plainText)
+        throw Error('Rich clipboard source projection changed.');
+    // Do not apply email whitespace formatting. Tabs/leading spaces in
+    // HTML must project to exactly the same code as text/plain.
+    return {html,plainText};
+}
+
+function captureClipboardRange(root,range,{allowCollapsed=false}={}) {
+    if(!range||root.isConnected===false||root.isContentEditable===false||(!allowCollapsed&&range.collapsed)||
+       !root.contains(range.startContainer)||!root.contains(range.endContainer)||
+       sourceExcludedAncestor(range.startContainer,root)||sourceExcludedAncestor(range.endContainer,root))return null;
+    return {root,html:root.innerHTML,start:range.startContainer,end:range.endContainer,
+        startOffset:range.startOffset,endOffset:range.endOffset,collapsed:range.collapsed};
+}
+
+function clipboardRangeCurrent(root,range,captured) {
+    return !!captured&&!!range&&captured.root===root&&root.isConnected!==false&&root.isContentEditable!==false&&
+        root.innerHTML===captured.html&&range.startContainer===captured.start&&range.endContainer===captured.end&&
+        root.contains(range.startContainer)&&root.contains(range.endContainer)&&
+        range.startOffset===captured.startOffset&&range.endOffset===captured.endOffset&&range.collapsed===captured.collapsed;
+}
+// END SHARED SOURCE CLIPBOARD
+
+
+// Legacy general-text helper retained for local developer commands.
 function extractTextWithNewlines(container) {
     let result = '';
 
@@ -8403,18 +8573,24 @@ function extractTextWithNewlines(container) {
 
 
 document.getElementById('editor').addEventListener('paste', function (event) {
-    // Allow browser paste first
+    // Allow native paste; recognise new nodes without relabeling existing
+    // notes on ordinary edits, reopen, or history restoration.
+    const root = document.getElementById('editor');
+    const previousNotes = new Set(spectralNoteNodes(root));
+    const previousMedia = new Set(spectralMediaNodes(root));
     setTimeout(() => {
-        hydrateEditorControls(document.getElementById('editor'));
-    }, 100); // small delay to wait for paste to finish
+        refreshInsertedSpectralNotes(root, root, previousNotes);
+        identifyInsertedSpectralMedia(root, root, previousMedia);
+        hydrateEditorControls(root);
+    }, 0);
 });
 
 function protectSvgBlocksForStringProcessing(html) {
-  const holder = document.createElement('div');
+  const holder = document.createElement('template');
   holder.innerHTML = html;
   const svgBlocks = [];
 
-  holder.querySelectorAll('svg').forEach((svg, index) => {
+  holder.content.querySelectorAll('svg').forEach((svg, index) => {
     const token = `SPECTRAL_SVG_PLACEHOLDER_${index}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     svgBlocks.push({ token, html: svg.outerHTML });
     svg.replaceWith(document.createTextNode(token));
@@ -9662,7 +9838,8 @@ async function dd(n = 1) {
     
 
     const editor = document.getElementById("editor");
-    const cursorRange = savedEditorRange.cloneRange();
+    const cursorRange = savedEditorRange?.cloneRange();
+    if (!cursorRange || !editor.contains(cursorRange.commonAncestorContainer)) {setStatus('No caret in the editor.');return null;}
     if (!cursorRange.collapsed) {
         setStatus("⚠️ No single cursor to delete from.");
         return;
@@ -9675,7 +9852,7 @@ async function dd(n = 1) {
 
     while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (!node.textContent.trim()) continue;
+        if (sourceExcludedAncestor(node,editor)||!node.textContent.trim()) continue;
 
         const range = document.createRange();
         range.selectNodeContents(node);
@@ -9715,49 +9892,27 @@ async function dd(n = 1) {
     range.setEndAfter(linesToDelete[linesToDelete.length - 1]);
     extendRangeEndToTrailingLineControls(range, linesToDelete[linesToDelete.length - 1], editor);
 
-    // Copy to clipboard
-    const div = document.createElement("div");
-    div.appendChild(range.cloneContents());
-    div.querySelectorAll('.note-button').forEach(btn => {
-        // Serialize data-message as an attribute (won't be stripped if included cleanly)
-        btn.setAttribute('data-message', btn.dataset.message);
-    });
-    
-    // Process anchor tags with onclick
-    div.querySelectorAll('a[onclick]').forEach(anchor => {
-        const onclick = anchor.getAttribute('onclick');
-        const match = onclick?.match(/selectText\(['"](.+?)['"]\)/);
-        if (match) {
-            anchor.setAttribute('data-select-id', match[1]);
-        }
-        anchor.removeAttribute('onclick'); // remove the JS inline
-    });
-    const html = div.innerHTML;
-    const text = range.toString();
-
-    try {
-        await navigator.clipboard.write([
-            new ClipboardItem({
-                "text/plain": new Blob([text], { type: "text/plain" }),
-                "text/html": new Blob([html], { type: "text/html" })
-            })
-        ]);
-    } catch (err) {
-        setStatus("❌ Failed to copy before deletion");
-        return;
+    const captured=captureClipboardRange(editor,range),caret=captureClipboardRange(editor,savedEditorRange,{allowCollapsed:true});
+    if(!captured||!caret||!caret.collapsed){setStatus('No complete source line to delete; partial explanation selection refused.');return false;}
+    const copy=await writeSourceClipboardRange(range,editor);
+    if(!copy)return false;
+    if(document.getElementById('editor')!==editor||!clipboardRangeCurrent(editor,range,captured)||!clipboardRangeCurrent(editor,savedEditorRange,caret)){
+        setStatus('Lines copied, but editor or selection changed; deletion refused.');return false;
     }
-
-    // Delete from DOM
+    save(); // Existing explicit snapshot undo, before the verified deletion.
     range.deleteContents();
-    setStatus(`🗑️ Deleted and yanked!`);
+    savedEditorRange=null;
+    hydrateEditorControls(editor);
+    setStatus('Deleted and yanked; use snapshot undo to restore.');
+    return true;
 }
-
 
 async function yy(n = 1) {
 
 
     const editor = document.getElementById("editor");
-    const cursorRange = savedEditorRange.cloneRange();
+    const cursorRange = savedEditorRange?.cloneRange();
+    if (!cursorRange || !editor.contains(cursorRange.commonAncestorContainer)) {setStatus('No caret in the editor.');return null;}
     if (!cursorRange.collapsed) {
         setStatus("⚠️ No single cursor to yank from.");
         return;
@@ -9770,7 +9925,7 @@ async function yy(n = 1) {
 
     while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (!node.textContent.trim()) continue;
+        if (sourceExcludedAncestor(node,editor)||!node.textContent.trim()) continue;
 
         const range = document.createRange();
         range.selectNodeContents(node);
@@ -9810,38 +9965,24 @@ async function yy(n = 1) {
     range.setEndAfter(linesToCopy[linesToCopy.length - 1]);
     extendRangeEndToTrailingLineControls(range, linesToCopy[linesToCopy.length - 1], editor);
 
-    // Extract contents to clipboard
-    const div = document.createElement("div");
-    div.appendChild(range.cloneContents());
-    // Optional: Clean up & preserve note buttons
-    div.querySelectorAll('.note-button').forEach(btn => {
-        // Serialize data-message as an attribute (won't be stripped if included cleanly)
-        btn.setAttribute('data-message', btn.dataset.message);
-    });
-    
-    // Process anchor tags with onclick
-    div.querySelectorAll('a[onclick]').forEach(anchor => {
-        const onclick = anchor.getAttribute('onclick');
-        const match = onclick?.match(/selectText\(['"](.+?)['"]\)/);
-        if (match) {
-            anchor.setAttribute('data-select-id', match[1]);
-        }
-        anchor.removeAttribute('onclick'); // remove the JS inline
-    });
-    const html = div.innerHTML;
-    const text = range.toString();
+    const copy=await writeSourceClipboardRange(range,editor);
+    if(copy)setStatus('Yanked!');
+    return copy;
+}
 
-    try {
-        await navigator.clipboard.write([
-            new ClipboardItem({
-                "text/plain": new Blob([text], { type: "text/plain" }),
-                "text/html": new Blob([html], { type: "text/html" })
-            })
-        ]);
-        setStatus(`📋 Yanked!`);
-    } catch (err) {
-        setStatus("❌ Failed to copy to clipboard");
-    }
+async function writeSourceClipboardRange(range,editor) {
+    try{
+        const copy=prepareSourceClipboardCopy(range,editor);
+        if(!copy){setStatus('No complete source or explanation selected.');return null;}
+        if(!window.ClipboardItem||!navigator.clipboard?.write){
+            setStatus('Rich clipboard unavailable; no source deletion.');return null;
+        }
+        await navigator.clipboard.write([new ClipboardItem({
+            'text/plain':new Blob([copy.plainText],{type:'text/plain'}),
+            'text/html':new Blob([copy.html],{type:'text/html'})
+        })]);
+        return copy;
+    }catch(error){setStatus('Clipboard copy failed: '+error.message);return null;}
 }
 
 function getNextNodeAfterSubtree(node, root) {
@@ -9884,26 +10025,35 @@ function extendRangeEndToTrailingLineControls(range, anchorNode, root) {
     }
 }
 
-async function py() {
-    if (!savedEditorRange || !document.getElementById('editor').contains(savedEditorRange.commonAncestorContainer)) {
-        setStatus('No caret line for py.');
-        return;
-    }
-    const html = await readClipboardHtmlOrTextAsHtml();
-    if (!html) {
-        setStatus('Clipboard is empty.');
-        return;
-    }
-    const lineEnd = getCurrentLineEndIndex();
-    insertHtmlAtIndex(lineEnd, '<br>' + html);
-    setStatus('Pasted clipboard at next line.');
+async function py(capturedHtml) {
+    const editor=document.getElementById('editor'),captured=captureClipboardRange(editor,savedEditorRange,{allowCollapsed:true});
+    if(!captured){setStatus('No caret line for py.');return false;}
+    try{
+        const html=capturedHtml===undefined?await readClipboardHtmlOrTextAsHtml():capturedHtml;
+        if(!html){setStatus('Clipboard is empty.');return false;}
+        if(document.getElementById('editor')!==editor||!clipboardRangeCurrent(editor,savedEditorRange,captured)){
+            setStatus('Editor or caret changed while reading clipboard; paste refused.');return false;
+        }
+        const lineEnd=getCurrentLineEndIndex();
+        save();
+        if(!insertHtmlAtIndex(lineEnd,'<br>'+html))return false;
+        setStatus('Pasted clipboard at next line.');
+        return true;
+    }catch(error){setStatus('py failed: '+error.message);return false;}
 }
 
 async function yp(n = 1) {
-    const count = Math.max(1, Number.parseInt(n, 10) || 1);
-    await yy(count);
-    await py();
-    setStatus(`Yanked and pasted ${count} line${count === 1 ? '' : 's'} after current line.`);
+    const count=Math.max(1,Number.parseInt(n,10)||1),editor=document.getElementById('editor');
+    const captured=captureClipboardRange(editor,savedEditorRange,{allowCollapsed:true});
+    if(!captured||!captured.collapsed){setStatus('No single caret line for yank and paste.');return false;}
+    const copy=await yy(count);
+    if(!copy)return false;
+    if(document.getElementById('editor')!==editor||!clipboardRangeCurrent(editor,savedEditorRange,captured)){
+        setStatus('Lines copied, but editor or caret changed; paste refused.');return false;
+    }
+    if(!await py(copy.html))return false;
+    setStatus(`Yanked and pasted ${count} line${count===1?'':'s'} after current line.`);
+    return true;
 }
 
 async function readClipboardHtmlOrTextAsHtml() {
@@ -9940,14 +10090,17 @@ function insertHtmlAtIndex(indexStr, html) {
     const pos = getDOMPositionFromIndex(indexStr);
     if (!pos) {
         setStatus('Invalid index: ' + indexStr);
-        return;
+        return false;
     }
     const range = document.createRange();
     range.setStart(pos.container, pos.offset);
     range.collapse(true);
     const fragment = range.createContextualFragment(String(html || ''));
+    refreshInsertedSpectralNotes(fragment, document.getElementById('editor'));
+    identifyInsertedSpectralMedia(fragment, document.getElementById('editor'));
     range.insertNode(fragment);
     hydrateEditorControls(document.getElementById('editor'));
+    return true;
 }
 
 
@@ -10093,23 +10246,211 @@ function removeAllButtonsFromEditor() {
     setStatus(`🧹 Removed ${buttons.length} button(s) from the editor.`);
 }
 
+// BEGIN SHARED GUARDED NORMALIZATION
+// The old "sanitize" command formatted for email and changed live tabs.
+// Accept only transformations with an exact source/annotation proof AND
+// a matching narrow in-place plan. Never rebuild the rich editor wholesale.
+function normalizationEvidence(root) {
+    const sourceOnly=root.cloneNode(true);
+    stripSourceExcludedNodes(sourceOnly);
+    const atoms=Array.from(root.querySelectorAll(sourceExcludedSelector()+', a, [contenteditable="false"], [data-select-id]'))
+        .map(node=>node.outerHTML);
+    return {source:sourceClipboardTreeText(sourceOnly),atoms};
+}
+
+function sameNormalizationEvidence(a,b) {
+    return a.source===b.source&&a.atoms.length===b.atoms.length&&a.atoms.every((x,i)=>x===b.atoms[i]);
+}
+
+function newlineNormalizationEdits(root) {
+    const allowed=new Set(['DIV','P','SPAN','B','STRONG','I','EM','U','S','STRIKE','CODE','MARK','FONT','SMALL','BIG','SUB','SUP']);
+    const edits=[];
+    function visit(parent) {
+        for(const node of parent.childNodes) {
+            if(node.nodeType===Node.TEXT_NODE) {
+                if(node.nodeValue.includes('\n'))edits.push({node,value:node.nodeValue});
+            } else if(node.nodeType===Node.ELEMENT_NODE&&allowed.has(node.tagName.toUpperCase())&&
+                !node.matches(sourceExcludedSelector()+', [contenteditable], [data-select-id]')&&
+                !node.getAttributeNames().some(a=>a==='id'||a.startsWith('data-')||a.startsWith('on'))) {
+                visit(node);
+            }
+            // Everything else (SVG, media, notes, links, form controls,
+            // tables, custom/unknown or metadata-bearing elements) is opaque.
+        }
+    }
+    visit(root);
+    return edits;
+}
+
+function replaceLiteralNewlineNode(edit,ledger) {
+    const node=edit.node,parent=node.parentNode,doc=node.ownerDocument;
+    if(!parent||node.nodeValue!==edit.value)throw Error('Normalization text node changed.');
+    const parts=edit.value.split('\n'),nodes=[],fragment=doc.createDocumentFragment();
+    parts.forEach((part,i)=>{
+        if(i)nodes.push(doc.createElement('br'));
+        if(part)nodes.push(doc.createTextNode(part));
+    });
+    for(const n of nodes)fragment.appendChild(n);
+    const entry={node,parent,nodes};ledger.push(entry);
+    parent.replaceChild(fragment,node);
+}
+
+function prepareGuardedNormalization(root) {
+    const refuse=reason=>({status:'refused',reason});
+    if(!root||root.isConnected===false||root.isContentEditable===false)return refuse('Editor is unavailable or read-only.');
+    const original=root.innerHTML;
+    if(original.length>16*1024*1024)return refuse('HTML exceeds the normalization proof budget.');
+    const before=normalizationEvidence(root);
+    const parsed=document.createElement('template');parsed.innerHTML=original;
+    if(parsed.innerHTML!==original||!sameNormalizationEvidence(before,normalizationEvidence(parsed.content)))
+        return refuse('Original HTML could not be verified after inert parsing.');
+    const converted=postProcessForEmail(original);
+    if(converted.length>16*1024*1024)return refuse('Presentation candidate exceeds the normalization proof budget.');
+    const candidate=document.createElement('template');candidate.innerHTML=converted;
+    const after=normalizationEvidence(candidate.content);
+    if(before.source!==after.source)return refuse('Presentation formatting would change compiler-visible source. Use Email HTML for a presentation-only copy.');
+    if(!sameNormalizationEvidence(before,after))return refuse('Presentation candidate would change protected explanation or link markup.');
+    if(candidate.innerHTML===original)return {status:'unchanged'};
+    // The only live changes permitted by this command are source-text LF
+    // -> BR substitutions in well-understood editable markup. Independently
+    // reconstruct those changes without the regex-based email converter.
+    const edits=newlineNormalizationEdits(root),model=newlineNormalizationEdits(parsed.content);
+    if(!edits.length||edits.length!==model.length||edits.some((e,i)=>e.value!==model[i].value))
+        return refuse('Presentation changes cannot be represented by a verified local normalization.');
+    const modelLedger=[];
+    for(const e of model)replaceLiteralNewlineNode(e,modelLedger);
+    if(parsed.innerHTML!==candidate.innerHTML||!sameNormalizationEvidence(before,normalizationEvidence(parsed.content)))
+        return refuse('Presentation changes exceed safe literal line-break normalization.');
+    return {status:'verified',root,original,before,candidate:candidate.innerHTML,edits};
+}
+
+function commitGuardedNormalization(plan,snapshot) {
+    const root=plan.root;
+    const current=()=>root.isConnected!==false&&root.isContentEditable!==false&&root.innerHTML===plan.original&&
+        sameNormalizationEvidence(plan.before,normalizationEvidence(root))&&
+        plan.edits.every(e=>root.contains(e.node)&&e.node.nodeValue===e.value);
+    if(plan.status!=='verified'||!current())return {status:'refused',reason:'Editor changed before normalization.'};
+    snapshot();
+    if(!current())return {status:'refused',reason:'Editor changed during snapshot; normalization refused.'};
+    const ledger=[];
+    try{
+        for(const edit of plan.edits)replaceLiteralNewlineNode(edit,ledger);
+        if(root.innerHTML!==plan.candidate||!sameNormalizationEvidence(plan.before,normalizationEvidence(root)))
+            throw Error('Post-normalization proof failed.');
+        return {status:'normalized',count:plan.edits.length};
+    }catch(error){
+        // Restore original text node objects, not a reparsed rich document.
+        // If a foreign mutation interferes, report uncertainty explicitly.
+        let rollback=true;
+        for(const {node,parent,nodes} of ledger.reverse()){
+            try{
+                if(node.parentNode===parent&&nodes.every(n=>n.parentNode!==parent))continue;
+                if(node.parentNode||nodes.some(n=>n.parentNode!==parent))throw Error('Unexpected node identity.');
+                parent.replaceChild(node,nodes[0]);
+                for(const n of nodes.slice(1))parent.removeChild(n);
+            }catch{rollback=false;}
+        }
+        try {rollback=rollback&&root.innerHTML===plan.original&&sameNormalizationEvidence(plan.before,normalizationEvidence(root));}
+        catch {rollback=false;}
+        return {status:rollback?'rolled-back':'uncertain',reason:rollback?'Normalization failed; original nodes restored.':'Normalization not verified; use the saved snapshot and inspect the editor.'};
+    }
+}
+// END SHARED GUARDED NORMALIZATION
+
 function sanitizeHtml() {
-    const editor = document.getElementById('editor');
+    const editor=document.getElementById('editor');
+    try{
+        const plan=prepareGuardedNormalization(editor);
+        if(plan.status!=='verified'){
+            setStatus(plan.status==='unchanged'?'HTML already normalized; no change.':plan.reason);
+            return plan.status;
+        }
+        const result=commitGuardedNormalization(plan,save);
+        if(result.status==='normalized'){
+            savedEditorRange=null;
+            setStatus('Normalized literal line breaks; source and explanations preserved.');
+        }else setStatus(result.reason);
+        return result.status;
+    }catch(error){setStatus('Normalization refused: '+error.message);return 'refused';}
+}
 
-    const processed = postProcessForEmail(editor.innerHTML);
+async function copyEmailPresentationHtml() {
+    try{
+        const captured=document.getElementById('editor').innerHTML;
+        if(captured.length>16*1024*1024)throw Error('Presentation HTML exceeds copy budget.');
+        const html=postProcessForEmail(captured);
+        if(html.length>16*1024*1024)throw Error('Presentation HTML exceeds copy budget.');
+        // Literal HTML markup only, never misleading source/HTML MIME.
+        await copyTextToClipboardRobust(html);
+        setStatus('Copied presentation-only email HTML markup; source unchanged.');
+        return true;
+    }catch(error){setStatus('Email HTML copy failed: '+error.message);return false;}
+}
 
-    // Replace the content in the editor
-    editor.innerHTML = processed;
-
-    setStatus("Editor content sanitized");
+// BEGIN SHARED PROTECTED SPAN NORMALIZATION
+// Source-neutral carriers are not generic styled spans. Clean only known
+// source/presentation text subtrees; preserve the nodes and exact markup of
+// annotations, links, transient cursors, metadata and embedded controls.
+function spanCleanupProtection(root) {
+    const opaque=new WeakSet(),containsOpaque=new WeakSet();
+    const known=new Set(['BODY','DIV','P','SPAN','B','STRONG','I','EM','U','S','STRIKE','CODE','PRE','MARK','FONT','SMALL','BIG',
+        'SUB','SUP','BR','LI','UL','OL','DL','DT','DD','H1','H2','H3','H4','H5','H6','BLOCKQUOTE','SECTION','ARTICLE','HEADER','FOOTER','MAIN','HR']);
+    const blocked=sourceExcludedSelector()+', a, input, textarea, select, script, style, table, [data-select-id]';
+    function isOpaque(node) {
+        if(node.nodeType!==Node.ELEMENT_NODE)return false;
+        if(!known.has(node.tagName.toUpperCase())||node.matches(blocked)||node.getAttribute('contenteditable')==='false')return true;
+        // An editor or popup root normally carries its own ID/editability
+        // and application metadata. They do not make its source children
+        // opaque. Descendant semantic/active/identity attributes do.
+        return node!==root&&(node.hasAttribute('contenteditable')||
+            node.getAttributeNames().some(name=>!['class','style'].includes(name))||
+        String(node.getAttribute('class')||'').split(/\s+/).some(name=>name.startsWith('spectral-')));
+    }
+    const stack=[root];
+    while(stack.length){
+        const node=stack.pop();
+        if(isOpaque(node)){
+            opaque.add(node);
+            for(let parent=node;parent&&!containsOpaque.has(parent);parent=parent.parentNode){
+                containsOpaque.add(parent);
+                if(parent===root)break;
+            }
+            continue; // Do not inspect or normalize opaque descendants.
+        }
+        for(const child of node.childNodes)if(child.nodeType===Node.ELEMENT_NODE||child.nodeType===Node.DOCUMENT_FRAGMENT_NODE)stack.push(child);
+    }
+    function allowsSpan(span){
+        if(!root.contains(span)||containsOpaque.has(span))return false;
+        for(let parent=span;parent;parent=parent.parentNode){
+            if(opaque.has(parent))return false;
+            if(parent===root)break;
+        }
+        return true;
+    }
+    function normalizeSafeSubtrees(){
+        const pending=[root];
+        while(pending.length){
+            const node=pending.pop();
+            if(opaque.has(node))continue;
+            if(!containsOpaque.has(node)){
+                // Native normalize updates live DOM Ranges. Do not do a
+                // manual sibling text merge or recurse through rich atoms.
+                node.normalize();
+                continue;
+            }
+            for(const child of node.childNodes)if(child.nodeType===Node.ELEMENT_NODE||child.nodeType===Node.DOCUMENT_FRAGMENT_NODE)pending.push(child);
+        }
+    }
+    return {allowsSpan,normalizeSafeSubtrees};
 }
 
 function normalizeEditorDom(root = document.getElementById('editor'), opts = {}) {
     if (!root) return { removedEmptySpans: 0, unwrappedPlainSpans: 0, mergedSpans: 0 };
 
     const stats = { removedEmptySpans: 0, unwrappedPlainSpans: 0, mergedSpans: 0 };
+    const protection=spanCleanupProtection(root);
     const isInlineTextSpan = span =>
-        span.tagName === 'SPAN' &&
+        protection.allowsSpan(span) && span.tagName === 'SPAN' &&
         !span.closest('svg') &&
         !span.querySelector('svg, img, picture, audio, video, canvas, object, embed, iframe, button, input, textarea, select, table, [contenteditable]') &&
         getComputedStyle(span).display === 'inline';
@@ -10125,7 +10466,7 @@ function normalizeEditorDom(root = document.getElementById('editor'), opts = {})
         a.className === b.className &&
         (a.getAttribute('style') || '') === (b.getAttribute('style') || '');
 
-    root.normalize();
+    protection.normalizeSafeSubtrees();
 
     root.querySelectorAll('span').forEach(span => {
         if (!span.parentNode) return;
@@ -10140,7 +10481,7 @@ function normalizeEditorDom(root = document.getElementById('editor'), opts = {})
         }
     });
 
-    root.normalize();
+    protection.normalizeSafeSubtrees();
 
     Array.from(root.querySelectorAll('span')).reverse().forEach(span => {
         if (!span.parentNode || !isMergeableSpan(span)) return;
@@ -10161,13 +10502,14 @@ function normalizeEditorDom(root = document.getElementById('editor'), opts = {})
         }
     });
 
-    root.normalize();
+    protection.normalizeSafeSubtrees();
 
     if (!opts.quiet) {
         setStatus(`Normalized editor DOM: removed ${stats.removedEmptySpans} empty span(s), unwrapped ${stats.unwrappedPlainSpans}, merged ${stats.mergedSpans}.`);
     }
     return stats;
 }
+// END SHARED PROTECTED SPAN NORMALIZATION
 
 async function pasteSegmentsAcrossLines() {
     const editor = document.getElementById('editor');
@@ -10476,6 +10818,8 @@ async function pasteHtmlAtCursors() {
         for (const cursor of sortedCursors) {
             const range = cursor.range;
             const frag = document.createRange().createContextualFragment(pasteContent);
+            refreshInsertedSpectralNotes(frag, document.getElementById('editor'));
+            identifyInsertedSpectralMedia(frag, document.getElementById('editor'));
 
             // Capture last node of inserted fragment
             const lastNode = frag.lastChild;
@@ -11086,6 +11430,8 @@ function insertSvg() {
                 const editor = document.getElementById('editor');
                 const fitToEditor = editorHasTextOutsideInlineSvg(editor);
                 const svg = parseSvgText(e.target.result || '', { fitToEditor });
+                giveNewSpectralMediaId(svg, editor);
+                range.collapse(false);
                 insertNodeAtEditorRange(svg, range);
                 hydrateEditorControls();
                 setStatus(fitToEditor
@@ -11465,6 +11811,7 @@ function createNote(indexStr, text, label = '') {
     btn.setAttribute('data-message', Base64.encode(String(text || '')));
     btn.setAttribute("onclick", 'noteButtonClickHandler(event)');
     btn.setAttribute("class", "note-button");
+    giveNewSpectralNoteId(btn, document.getElementById('editor'));
     btn.onclick = noteButtonClickHandler;
 
     range.insertNode(btn);

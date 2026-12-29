@@ -4,7 +4,7 @@ userproc ora_set_maxrows {maxrows} {
 ora_set_maxrows 100;
 userproc ora_setenv {env} {
     if {$env == "mydb"} {
-        userproc ora_connstring {} {return "DSN=MYDB;UID=INVENTORY1;PWD=INVENTORY1";} } else {
+        userproc ora_connstring {} {return "DSN=REDACTED;UID=REDACTED;PWD=REDACTED";} } else {
         error "Invalid environment"
     }
 }

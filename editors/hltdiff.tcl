@@ -118,6 +118,10 @@ exec wish "$0" -- ${1+"$@"}
 ###############################################################################
 
 package require Tk 8.0
+# Use the same exact-file/identity and verified sibling-temp replacement
+# contract as the main Spectral editor. Missing helper must not allow
+# an unguarded HLT merge.
+source [file join [file dirname [file normalize [info script]]] spectral_tk_source_guard.tcl]
 
 # Change to t for trace info on stderr
 set g(debug) f
@@ -421,7 +425,10 @@ if {[file exists $rcfile]} {
 # if the user has a diffopt defined in their rc file, we'll magically
 # convert that to diffcmd...
 if {[info exists opts(diffopt)]} {
-    set opts(diffcmd) "diff $opts(diffopt)"
+    if {[catch {set opts(diffcmd) [linsert $opts(diffopt) 0 diff]} msg]} {
+        set opts(diffcmd) [list diff]
+        set startupError "Old diffopt preference is not a literal Tcl list: $msg. Default diff selected; review General preferences."
+    }
 }
 
 # Work-around for bad font approximations,
@@ -440,6 +447,7 @@ proc do-exit {{returncode {}}} {
     debug-info "do-exit ($returncode)"
     global g
 
+    if {$returncode eq "" && ![merge-confirm-exit]} {return}
     # we don't particularly care if del-tmp fails.
     catch {del-tmp}
     if {$returncode == ""} {
@@ -481,13 +489,14 @@ proc fatal-error {msg} {
 ###############################################################################
 # Return the name of a temporary file
 ###############################################################################
-proc tmpfile {n} {
+proc tmpfile {n {suffix ""}} {
     #debug-info "tmpfile ($n)"
     global g opts
     global uniq
     set uniq [expr ($uniq + 1) ]
     set tmpdir [file nativename $opts(tmpdir)]
-    set tmpfile [file join $tmpdir "[pid]-$n-$uniq"]
+    if {$suffix ni {"" .hlt}} {error "Unsupported comparison temp suffix."}
+    set tmpfile [file join $tmpdir "[pid]-$n-$uniq$suffix"]
     set access [list RDWR CREAT EXCL TRUNC]
     set perm 0600
     if {[catch {open $tmpfile $access $perm} fid ]} {
@@ -504,81 +513,219 @@ proc tmpfile {n} {
 # Execute a command.
 # Returns "$stdout $stderr $exitcode" if exit code != 0
 ###############################################################################
-proc run-command {cmd} {
-    #debug-info "run-command ($cmd)"
-    global opts errorCode
-
-    set stderr ""
-    set exitcode 0
-    set errfile [tmpfile "r"]
-    debug-info "$cmd"
-    set failed [catch "$cmd \"2>$errfile\"" stdout]
-    # Read stderr output
-    catch {
-        set hndl [open "$errfile" r]
-        set stderr [read $hndl]
-        close $hndl
+# Literal local child-process boundary. Tcl exec itself interprets
+# pipeline/redirection/background tokens even when given argv by list
+# expansion, so reject those words too. The executable and its normal
+# options remain a trusted local preference, never received scripts.
+proc hlt:validateArgv {argv} {
+    if {[catch {set n [llength $argv]}] || !$n || $n>1024 ||
+        [lindex $argv 0] eq "" || [string match -* [lindex $argv 0]]} {
+        error "Comparison command must be a nonempty Tcl argument list."
     }
-    if {$failed} {
-        switch -- [lindex $errorCode 0] {
-        "CHILDSTATUS" {
-                set exitcode [lindex $errorCode 2]
+    foreach word $argv {
+        if {[string first \x00 $word]>=0 || [string length $word]>32768 ||
+            $word eq "&" || [regexp {^(\||<|>|2>)} $word]} {
+            error "Process pipelines, redirections and background operators are not comparison arguments."
+        }
+    }
+    return $argv
+}
+
+proc hlt:ownedCapture {dir name} {
+    set ch [file tempfile path [file join $dir "spectral-$name-XXXXXX"]]
+    set path [file normalize $path]
+    try {
+        file lstat $path info
+        if {[file dirname $path] ne $dir || $info(type) ne "file"} {
+            error "Could not create a regular owned comparison capture."
+        }
+        fconfigure $ch -encoding binary -translation binary
+        return [list $ch $path [list $info(dev) $info(ino)]]
+    } on error {msg opts} {
+        catch {close $ch}
+        catch {file delete $path}
+        return -options $opts $msg
+    }
+}
+proc hlt:readCapture {record limit} {
+    lassign $record ch path identity
+    file lstat $path info
+    if {$info(type) ne "file" || [list $info(dev) $info(ino)] ne $identity ||
+        $info(size)>$limit} {error "Comparison process output exceeded its capture limit or identity changed."}
+    seek $ch 0 start
+    set bytes [read $ch [expr {$limit+1}]]
+    file lstat $path afterInfo
+    if {[string length $bytes]>$limit || [string length $bytes]!=$info(size) || ![eof $ch] ||
+        $afterInfo(type) ne "file" || [list $afterInfo(dev) $afterInfo(ino)] ne $identity ||
+        $afterInfo(size)!=$info(size) || $afterInfo(mtime)!=$info(mtime) || $afterInfo(ctime)!=$info(ctime)} {
+        error "Comparison process output was incomplete or too large."
+    }
+    return $bytes
+}
+proc hlt:releaseCapture {record} {
+    if {$record eq ""} return
+    lassign $record ch path identity
+    catch {close $ch}
+    if {![catch {file lstat $path info}] && $info(type) eq "file" &&
+        [list $info(dev) $info(ino)] eq $identity} {catch {file delete $path}}
+}
+proc hlt:run-command-argv {argv {outLimit 134217728} {errLimit 1048576}} {
+    global opts
+    hlt:validateArgv $argv
+    foreach limit [list $outLimit $errLimit] {
+        if {![string is integer -strict $limit] || $limit<0 || $limit>134217728} {error "Invalid child output read limit."}
+    }
+    set dir [file normalize $opts(tmpdir)]
+    if {![file isdirectory $dir]} {error "Comparison temporary directory does not exist."}
+    set outRecord "";set errRecord ""
+    try {
+        set outRecord [hlt:ownedCapture $dir diff-out]
+        set errRecord [hlt:ownedCapture $dir diff-err]
+        # Only our two fixed channel redirects are recognized by exec.
+        # No shell, string-to-script conversion, or dynamic evaluation.
+        set failed [catch {exec -- {*}$argv >@ [lindex $outRecord 0] 2>@ [lindex $errRecord 0]} message options]
+        set stdout [hlt:readCapture $outRecord $outLimit]
+        set stderr [hlt:readCapture $errRecord $errLimit]
+        set status 0
+        if {$failed} {
+            set code [dict get $options -errorcode]
+            if {[lindex $code 0] eq "CHILDSTATUS"} {
+                set status [lindex $code 2]
+            } else {
+                set status -1
+                if {$stderr eq ""} {set stderr [encoding convertto utf-8 $message]}
             }
-        "POSIX" {
-                if {$stderr == ""} {
-                    set stderr $stdout
+        }
+        return [list $stdout $stderr $status]
+    } finally {
+        hlt:releaseCapture $outRecord
+        hlt:releaseCapture $errRecord
+    }
+}
+proc hlt:diffArgv {left right} {
+    global opts
+    # Tcl lists preserve executable paths and arguments including spaces.
+    # Absolute operands cannot be mistaken for exec redirection/options.
+    set argv $opts(diffcmd)
+    hlt:validateArgv $argv
+    if {$opts(ignoreblanks)} {set argv [concat $argv $opts(ignoreblanksopt)]}
+    lappend argv [file normalize $left] [file normalize $right]
+    return [hlt:validateArgv $argv]
+}
+proc hlt:diffLineCount {path} {
+    # GNU normal diff counts LF-delimited records, including one final
+    # unterminated line. Count actual effective operands, not Tk indices.
+    # Limit input size as well as read-back size; this is not a child
+    # process CPU/time/disk sandbox.
+    set limit 134217728
+    file stat $path info
+    if {$info(type) ne "file" || $info(size)>$limit} {
+        error "Comparison operand is not a bounded regular file (128 MiB maximum)."
+    }
+    if {$::tcl_platform(platform) eq "unix"} {set ch [open $path {RDONLY NONBLOCK}]} else {set ch [open $path rb]}
+    set total 0;set lines 0;set last ""
+    try {
+        fconfigure $ch -encoding binary -translation binary
+        while {1} {
+            set chunk [read $ch 65536]
+            set size [string length $chunk]
+            if {!$size} {
+                if {![eof $ch]} {error "Comparison input could not be read completely."}
+                break
+            }
+            incr total $size
+            if {$total>$limit} {error "Comparison input exceeds 128 MiB."}
+            incr lines [regexp -all {\n} $chunk]
+            if {$lines>2000000} {error "Comparison input exceeds two million LF-delimited records."}
+            set last [string index $chunk end]
+        }
+    } finally {close $ch}
+    if {$total!=$info(size)} {error "Comparison input changed while counting lines."}
+    if {$total && $last ne "\n"} {incr lines}
+    if {$lines>2000000} {error "Comparison input exceeds two million LF-delimited records."}
+    return $lines
+}
+
+proc hlt:normalDiffHeaders {stdout status leftLines rightLines} {
+    if {$status==0} {
+        if {$stdout ne ""} {error "A successful identical-file diff returned unexpected output."}
+        return {}
+    }
+    if {$status!=1} {error "Comparison did not produce normal diff status 0 or 1."}
+    set result {};set current {};set oldSeen 0;set newSeen 0;set separator 0;set lastLeft -1;set lastRight -1
+    set lines [split $stdout "\n"]
+    if {[lindex $lines end] eq ""} {set lines [lrange $lines 0 end-1]}
+    foreach raw $lines {
+        # diff's Windows output may have a CR before the protocol LF.
+        set line [string trimright $raw "\r"]
+        if {[regexp {\A(0|[1-9][0-9]{0,8})(?:,(0|[1-9][0-9]{0,8}))?([acd])(0|[1-9][0-9]{0,8})(?:,(0|[1-9][0-9]{0,8}))?\Z} $line -> a z op c y]} {
+            if {$current ne ""} {
+                lassign $current oldCount newCount previousOp
+                if {$oldSeen!=$oldCount || $newSeen!=$newCount || ($previousOp eq "c" && !$separator)} {
+                    error "Normal diff output has incomplete hunk contents."
                 }
-                set exitcode -1
             }
-        default {
-                set exitcode -1
+            if {$z eq ""} {set z $a}
+            if {$y eq ""} {set y $c}
+            if {$a>$z || $c>$y || $z>$leftLines || $y>$rightLines ||
+                ($op eq "a" && ($a!=$z || $c<1)) ||
+                ($op eq "d" && ($c!=$y || $a<1)) ||
+                ($op eq "c" && ($a<1 || $c<1)) ||
+                $a<$lastLeft || $c<$lastRight ||
+                ($a==$lastLeft && $c==$lastRight)} {
+                error "Normal diff hunk is outside its reviewed operands or out of order."
             }
+            set oldCount [expr {$op eq "a" ? 0 : $z-$a+1}]
+            set newCount [expr {$op eq "d" ? 0 : $y-$c+1}]
+            set current [list $oldCount $newCount $op]
+            set oldSeen 0;set newSeen 0;set separator 0
+            set lastLeft $z;set lastRight $y
+            lappend result $line
+            if {[llength $result]>250000} {error "Comparison exceeds 250000 normal diff hunks."}
+            continue
         }
+        if {$current eq ""} {error "Expected normal diff hunk headers, not unified, binary or diagnostic output."}
+        lassign $current oldCount newCount op
+        if {[string first "< " $line]==0 && !$separator && $oldSeen<$oldCount} {
+            incr oldSeen
+        } elseif {$line eq "---" && $op eq "c" && !$separator && $oldSeen==$oldCount} {
+            set separator 1
+        } elseif {[string first "> " $line]==0 && ($op eq "a" || $separator) && $newSeen<$newCount} {
+            incr newSeen
+        } elseif {[string first "\\ " $line]==0 && ($oldSeen || $newSeen)} {
+            # GNU diff's missing-final-newline annotation is not code.
+            continue
+        } else {error "Unexpected normal diff hunk content."}
     }
-
-    catch {file delete $errfile}
-    return [list "$stdout" "$stderr" "$exitcode"]
+    if {$current eq ""} {error "Diff reported differences but no normal diff hunks."}
+    lassign $current oldCount newCount op
+    if {$oldSeen!=$oldCount || $newSeen!=$newCount || ($op eq "c" && !$separator)} {
+        error "Normal diff output ended before its hunk was complete."
+    }
+    return $result
 }
-
-###############################################################################
-# Execute a command.  Die if unsuccessful.
-###############################################################################
-proc die-unless {cmd file} {
-    #debug-info "die-unless ($cmd $file)"
-    global opts errorCode
-
-    set file [string trim $file "\""]
-    set result [run-command "$cmd \">$file\""]
-    set stdout [lindex $result 0]
-    set stderr [lindex $result 1]
-    set exitcode [lindex $result 2]
-
-    if {$exitcode != 0} {
-        fatal-error "$stderr\n$stdout"
+proc hlt:runNormalDiff {left right} {
+    set argv [hlt:diffArgv $left $right]
+    set leftLines [hlt:diffLineCount [lindex $argv end-1]]
+    set rightLines [hlt:diffLineCount [lindex $argv end]]
+    show-info "Executing local comparison: $argv"
+    lassign [hlt:run-command-argv $argv] stdout stderr status
+    if {$status ni {0 1} || $stderr ne ""} {
+        set diagnostic [encoding convertfrom [encoding system] $stderr]
+        error "Comparison process did not complete normally (status $status). $diagnostic"
     }
+    return [list $status [hlt:normalDiffHeaders $stdout $status $leftLines $rightLines]]
 }
-
-###############################################################################
-# Filter PVCS output files that have CR-CR-LF end-of-lines
-###############################################################################
-proc filterCRCRLF {file} {
-    debug-info "filterCRCLF ($file)"
-    set outfile [tmpfile 9]
-    set inp [open $file r]
-    set out [open $outfile w]
-    fconfigure $inp -translation binary
-    fconfigure $out -translation binary
-    set CR [format %c 13]
-    while {![eof $inp]} {
-        set line [gets $inp]
-        if {[string length $line] && ![eof $inp]} {
-            regsub -all "$CR$CR" $line $CR line
-            puts $out $line
-        }
+proc hlt:recordAncestorHeaders {side headers} {
+    global g
+    if {$side ni {l r}} {error "Unknown ancestor comparison side."}
+    set g(diff3$side) {}
+    foreach line $headers {
+        regexp {^([0-9]+)(?:,([0-9]+))?} $line -> s e
+        if {$e eq ""} {set e $s}
+        lappend g(diff3$side) $s
+        for {set i $s} {$i<=$e} {incr i} {set g(diff3${side}$i) 1}
     }
-    close $inp
-    close $out
-    file rename -force $outfile $file
 }
 
 ###############################################################################
@@ -716,8 +863,7 @@ proc popup-merge {{writeproc merge-write-file}} {
     global opts
 
     if {$g(mergefileset)} {
-        $writeproc
-        return
+        return [$writeproc]
     }
 
     set path [tk_getSaveFile -defaultextension "" \
@@ -725,9 +871,16 @@ proc popup-merge {{writeproc merge-write-file}} {
       -initialfile [file nativename $g(mergefile)]]
 
     if {[string length $path] > 0} {
+        if {$writeproc eq "merge-write-file"} {
+            if {[catch {hlt:verifyReviewInputs;hlt:bindMergeTarget $path} msg]} {
+                do-error "Cannot select merge output: $msg"
+                return 0
+            }
+        }
         set g(mergefile) $path
-        $writeproc
+        return [$writeproc]
     }
+    return 0
 }
 
 ###############################################################################
@@ -821,254 +974,250 @@ proc split-conflictfile {name} {
 #   index   index in finfo array
 #   r            revision, "" for head revision
 ###############################################################################
-proc get-file-rev {f index {r ""}} {
-    debug-info "get-file-rev ($f $index \"$r\")"
-    global finfo
-    global opts
-    global tcl_platform
-
-    if {"$r" == ""} {
-        set rev "HEAD"
-        set acrev "HEAD"
-        set acopt ""
-        set cvsopt ""
-        set svnopt ""
-        set gitopt ""
-        set rcsopt ""
-        set sccsopt ""
-        set bkopt ""
-        set pvcsopt ""
-        set p4file "$f"
-        set hgopt ""
-    } else {
-        set rev "r$r"
-        set acrev "\"$r\""
-        set acopt "-v \"$r\""
-        set cvsopt "-r $r"
-        set svnopt "-r $r"
-        set gitopt "$r:"
-        set rcsopt "$r"
-        set sccsopt "-r$r"
-        set bkopt "-r$r"
-        set pvcsopt "-r$r"
-        set p4file "$f#$r"
-        set hgopt "-r$r"
-    }
-
-    set finfo(pth,$index) [tmpfile $index]
-    set finfo(tmp,$index) 1
-
-    # NB: it would probably be a Good Thing to move the definition
-    # of the various command to exec, to the preferences dialog.
-
-    regsub -all {\$} $f {\$} f
-    set dirname [file dirname $f]
-    set tailname [file tail $f]
-
-    debug-info " $f"
-    # For CVS, if it isn't checked out there is neither a CVS nor RCS
-    # directory.  It will however have a ,v suffix just like rcs.
-    # There is not necessarily a RCS directory for RCS, either. The file
-    # always has a ,v suffix.
-
-    if {[file isdirectory [file join $dirname CVS]]} {
-        set cmd "cvs"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f (CVS $rev)"
-        die-unless "exec $cmd update -p $cvsopt \"$f\"" "\"$finfo(pth,$index)\""
-    } elseif {! [catch {eval "exec svn info"}]} {
-        set cmd "svn"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        if {"$r" == "" || "$rev" == "rBASE"} {
-            set finfo(lbl,$index) "$f (SVN BASE)"
-        } else {
-            set finfo(lbl,$index) "$f (SVN $rev)"
-        }
-        die-unless "exec $cmd cat $svnopt \"$f\"" $finfo(pth,$index)
-    } elseif {[file isdirectory [file join $dirname .git]]} {
-        set cmd "git"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        # Won't work if you aren't actually in the work tree
-        debug-info "exec $cmd rev-parse --is-inside-work-tree"
-        if {[catch {eval "exec $cmd rev-parse --is-inside-work-tree"} err] } {
-           puts stderr "$err"
-           puts stderr "Please start in a git work tree."
-           exit 1
-        }
-        debug-info "exec $cmd rev-parse --show-prefix"
-        set prefix [exec $cmd rev-parse --show-prefix]
-        if {"$r" == "" || "$rev" == "rBASE"} {
-            set finfo(lbl,$index) "$f (GIT BASE)"
-            die-unless "exec $cmd show \":$prefix$f\"" $finfo(pth,$index)
-        } else {
-            set finfo(lbl,$index) "$f (GIT $rev)"
-            die-unless "exec $cmd show \"$gitopt$prefix$f\"" $finfo(pth,$index)
-        }
-    } elseif {[regexp {://} $f]} {
-        # Subversion command can have the form
-        # svn diff OLD-URL[@OLDREV] NEW-URL[@NEWREV]
-        if {![regsub {^.*@} $f {} rev]} {
-            set rev "HEAD"
-        }
-        regsub {@\d+$} $f {} path
-        set finfo(lbl,$index) "$f"
-        set cmd "svn"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        if {"$rev" == ""} {
-            set command "$cmd cat $path"
-        } else {
-            set command "$cmd cat -r$rev $path"
-        }
-        die-unless "exec $command" $finfo(pth,$index)
-    } elseif {[sccs-is-bk]} {
-	set cmd "bk"
-	set opt $bkopt
-	set finfo(lbl,$index) "$f (bitkeeper $rev)"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        die-unless "exec $cmd get -p $opt \"$f\"" "\"$finfo(pth,$index)\""
-    } elseif {[file isdirectory [file join $dirname SCCS]]} {
-	set finfo(lbl,$index) "$f (SCCS $rev)"
-	set opt $sccsopt
-	set cmd "sccs"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        die-unless "exec $cmd get -p $opt \"$f\"" "\"$finfo(pth,$index)\""
-    } elseif {[file isdirectory [file join $dirname RCS]]} {
-        set cmd "co"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f (RCS $rev)"
-        die-unless "exec $cmd -p$rcsopt \"$f\"" "\"$finfo(pth,$index)\""
-    } elseif {[file exists [file join $dirname $tailname,v]]} {
-        set cmd "co"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f (RCS $rev)"
-        die-unless "exec $cmd -p$rcsopt \"$f\"" \""$finfo(pth,$index)\""
-    } elseif {[file exists [file join $dirname vcs.cfg]] || [info exists ::env(VCSCFG)]} {
-        set cmd "get"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f (PVCS $rev)"
-        die-unless "exec $cmd -p $pvcsopt \"$f\"" "\"$finfo(pth,$index)\""
-        filterCRCRLF $finfo(pth,$index)
-    } elseif {[info exists ::env(P4CLIENT)] || [info exists ::env(P4CONFIG)]} {
-        set cmd "p4"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f (Perforce $rev)"
-        die-unless "exec $cmd print -q \"$p4file\"" "\"$finfo(pth,$index)\""
-    } elseif {[info exists ::env(ACCUREV_BIN)]} {
-        set cmd "accurev"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        set finfo(lbl,$index) "$f ($acrev)"
-        die-unless "exec $cmd cat $acopt \"$f\"" "\"$finfo(pth,$index)\""
-    } elseif {[info exists ::env(CLEARCASE_ROOT)]} {
-        set cmd "cleartool"
-        set finfo(lbl,$index) "$f (ClearCase $rev)"
-        debug-info "exec $cmd ls -s $f"
-        catch {exec $cmd ls -s $f} ctls
-        # get the path name to file minus the revision info
-        # (either CHECKEDOUT or a number)
-        if {![regexp {(\S+)/([^/]+)$} $ctls dummy path checkedout]} {
-            puts "Couldn't parse ct ls output '$ctls'"
-            exit
-        }
-        debug-info "exec $cmd lshistory -last 50 $f"
-        catch {exec $cmd lshistory -last 50 $f} ctlshistory
-        set lines [split $ctlshistory "\n"]
-        set predecessor ""
-        # find the previous version
-        if {$checkedout == "CHECKEDOUT" || $checkedout == 0} {
-            if {$checkedout == 0} {
-                set path [file dirname $path]
-            }
-            set pattern "create version \"($path/\[^/\]+)\""
-        } else {
-            incr checkedout -1
-            set pattern "create version \"($path/$checkedout)\""
-        }
-        # search the history of the file for the latest version on our branch
-        foreach l $lines {
-            if {[regexp $pattern $l dummy predecessor]} {
-                break
-            }
-        }
-        if {$predecessor != ""} {
-            set finfo(pth,$index) $predecessor
-            debug-info "  Setting lbl from predecessor $finfo(lbl,$index)"
-        } else {
-            puts "Couldn't deal with $f, exiting..."
-            exit
-        }
-    } elseif {[is-mercurial-repository $dirname]} {
-        # mercurial support
-        set cmd "hg"
-        if {$::tcl_platform(platform) == "windows"} {
-            append cmd ".exe"
-        }
-        if {"$r" == "" || "$rev" == "PARENT"} {
-            # in hg, the revision for cat defaults to the parent revision
-            # of the working directory
-            set finfo(lbl,$index) "$f (HG PARENT)"
-            die-unless "exec $cmd cat $f" $finfo(pth,$index)
-        } else {
-            set finfo(lbl,$index) "$f (HG $rev)"
-            die-unless "exec $cmd cat $hgopt $f" $finfo(pth,$index)
-        }
-    } else {
-        fatal-error "File '$f' is not part of a revision control system"
-    }
-    # Header above each file - if user has specified -L, override
-    #debug-info "  $finfo(lbl,$index)"
-    if {$finfo(userlbl,$index) != {}} {
-        set finfo(lbl,$index) $finfo(userlbl,$index)
-        debug-info "  User label: $finfo(lbl,$index)"
-    }
+# Literal revision retrieval with exact protected, locally owned output.
+proc hlt:vcsExecutable {name} {
+    if {$::tcl_platform(platform) eq "windows"} {return "$name.exe"}
+    return $name
 }
-
-proc is-mercurial-repository {dirname} {
-    debug-info "is-mercurial-repository ($dirname)"
-    # check for a .hg directory in all parent directories
+proc hlt:vcsRevision {revision} {
+    if {[string length $revision]>4096 || [regexp {[\x00-\x1f\x7f]} $revision] ||
+        [string match -* $revision]} {error "Invalid revision operand."}
+    if {$revision ne ""} {hlt:validateArgv [list revision $revision]}
+    return $revision
+}
+proc hlt:vcsOperand {path} {
+    if {$path eq "" || [regexp {[\x00-\x1f\x7f]} $path]} {error "Invalid file operand."}
+    if {[file pathtype $path] eq "relative"} {return "./$path"}
+    if {[file pathtype $path] eq "volumerelative"} {return [file normalize $path]}
+    return $path
+}
+proc hlt:findRepository {dirname} {
     set dirname [file normalize $dirname]
-    set prevdir {}
-    while {$dirname != $prevdir} {
-        set hgfilename [file join $dirname .hg]
-        if {[file isdirectory $hgfilename]} { return true }
-        set prevdir $dirname
-        set dirname [file dirname $dirname]
+    while {1} {
+        foreach {backend marker} {git .git svn .svn hg .hg} {
+            set path [file join $dirname $marker]
+            if {[file isdirectory $path] || ($backend eq "git" && [file isfile $path])} {
+                return [list $backend $dirname]
+            }
+        }
+        set parent [file dirname $dirname]
+        if {$parent eq $dirname} {return {}}
+        set dirname $parent
     }
-    return false
 }
-
-proc sccs-is-bk {} {
-    debug-info "sccs-is-bk ()"
-    set cmd [auto_execok "bk"]
-    set result 0
-    if {[string length $cmd] > 0} {
-        debug-info "exec bk root"
-        if {![catch {exec bk root} error]} {
-            set result 1
+proc hlt:repoRelativePath {root file} {
+    set root [file normalize $root]
+    set full [file normalize $file]
+    set prefix "[string trimright $root /]/"
+    set lead [string range $full 0 [expr {[string length $prefix]-1}]]
+    set same [expr {$::tcl_platform(platform) eq "windows" ? [string equal -nocase $prefix $lead] : $prefix eq $lead}]
+    if {!$same || [string length $full]<=[string length $prefix]} {
+        error "Revision input is not inside its local repository."
+    }
+    return [string range $full [string length $prefix] end]
+}
+proc hlt:run-in-directory {argv directory} {
+    if {$directory eq ""} {return [hlt:run-command-argv $argv]}
+    set original [pwd]
+    try {cd $directory;return [hlt:run-command-argv $argv]} finally {cd $original}
+}
+proc hlt:bkRoot {directory} {
+    set cmd [hlt:vcsExecutable bk]
+    if {[auto_execok $cmd] eq ""} {return 0}
+    if {[catch {lassign [hlt:run-in-directory [list $cmd root] $directory] stdout stderr status}]} {return 0}
+    return [expr {$status==0}]
+}
+proc hlt:revisionSpec {file revision} {
+    set r [hlt:vcsRevision $revision]
+    set rev [expr {$r eq "" ? "HEAD" : "r$r"}]
+    if {[regexp {\A[A-Za-z][A-Za-z0-9+.-]*://} $file]} {
+        # URL support is the existing explicit SVN user choice only;
+        # local repository detection never probes an unrelated cwd/URL.
+        if {![regexp -nocase {\A(?:svn|svn\+ssh|https?|file)://} $file] ||
+            [regexp {[\x00-\x1f\x7f]} $file]} {error "Unsupported revision URL."}
+        set argv [list [hlt:vcsExecutable svn] cat]
+        if {$r ne ""} {lappend argv -r $r}
+        lappend argv -- $file
+        return [dict create backend svn argv $argv directory "" label $file]
+    }
+    # Perforce depot paths are VCS objects, not native UNC paths.
+    # Do not normalize or probe them as local filesystem names.
+    if {[string first "//" $file]==0 && ([info exists ::env(P4CLIENT)] || [info exists ::env(P4CONFIG)])} {
+        if {[regexp {[\x00-\x1f\x7f]} $file]} {error "Invalid Perforce depot operand."}
+        set p4file $file
+        if {$r ne ""} {append p4file "#$r"}
+        set argv [list [hlt:vcsExecutable p4] print -q $p4file]
+        hlt:validateArgv $argv
+        return [dict create backend p4 argv $argv directory "" label "$file (Perforce $rev)"]
+    }
+    set full [file normalize $file]
+    set directory [file dirname $full]
+    set tail [file tail $full]
+    set operand [hlt:vcsOperand $file]
+    set repo [hlt:findRepository $directory]
+    set workdir "";set argv {};set backend "";set label ""
+    if {[file isdirectory [file join $directory CVS]]} {
+        set backend cvs;set workdir $directory
+        set argv [list [hlt:vcsExecutable cvs] update -p]
+        if {$r ne ""} {lappend argv -r $r}
+        lappend argv "./$tail"
+        set label "$file (CVS $rev)"
+    } elseif {$repo ne ""} {
+        lassign $repo backend root
+        switch -- $backend {
+            git {
+                if {[string first ":" $r]>=0} {error "Git revision may not contain a blob path separator."}
+                set rel [hlt:repoRelativePath $root $full]
+                set object [expr {$r eq "" || $r eq "BASE" ? ":$rel" : "${r}:$rel"}]
+                set argv [list [hlt:vcsExecutable git] -C $root --no-pager show --no-ext-diff --no-textconv $object --]
+                set label "$file (GIT [expr {$r eq "" || $r eq "BASE" ? "BASE" : $rev}])"
+            }
+            svn {
+                set argv [list [hlt:vcsExecutable svn] cat]
+                if {$r ne ""} {lappend argv -r $r}
+                # SVN interprets @ as a peg revision delimiter. Empty
+                # peg forces the actual local filename to stay literal.
+                set svnfile $full
+                if {[string first @ $svnfile]>=0} {append svnfile @}
+                lappend argv -- $svnfile
+                set label "$file (SVN [expr {$r eq "" || $r eq "BASE" ? "BASE" : $rev}])"
+            }
+            hg {
+                set rel [hlt:repoRelativePath $root $full]
+                set argv [list [hlt:vcsExecutable hg] --cwd $root cat]
+                if {$r ne "" && $r ne "PARENT"} {lappend argv -r $r}
+                lappend argv -- $rel
+                set label "$file (HG [expr {$r eq "" || $r eq "PARENT" ? "PARENT" : $rev}])"
+            }
+        }
+    } elseif {[hlt:bkRoot $directory]} {
+        set backend bk;set workdir $directory
+        set argv [list [hlt:vcsExecutable bk] get -p]
+        if {$r ne ""} {lappend argv "-r$r"}
+        lappend argv "./$tail"
+        set label "$file (bitkeeper $rev)"
+    } elseif {[file isdirectory [file join $directory SCCS]]} {
+        set backend sccs;set workdir $directory
+        set argv [list [hlt:vcsExecutable sccs] get -p]
+        if {$r ne ""} {lappend argv "-r$r"}
+        lappend argv "./$tail"
+        set label "$file (SCCS $rev)"
+    } elseif {[file isdirectory [file join $directory RCS]] || [file exists [file join $directory "$tail,v"]]} {
+        set backend rcs;set workdir $directory
+        set argv [list [hlt:vcsExecutable co] "-p$r" "./$tail"]
+        set label "$file (RCS $rev)"
+    } elseif {[file exists [file join $directory vcs.cfg]] || [info exists ::env(VCSCFG)]} {
+        set backend pvcs
+        set argv [list [hlt:vcsExecutable get] -p]
+        if {$r ne ""} {lappend argv "-r$r"}
+        lappend argv $operand
+        set label "$file (PVCS $rev)"
+    } elseif {[info exists ::env(P4CLIENT)] || [info exists ::env(P4CONFIG)]} {
+        set backend p4;set p4file $operand
+        if {$r ne ""} {append p4file "#$r"}
+        set argv [list [hlt:vcsExecutable p4] print -q $p4file]
+        set label "$file (Perforce $rev)"
+    } elseif {[info exists ::env(ACCUREV_BIN)]} {
+        set backend accurev
+        set argv [list [hlt:vcsExecutable accurev] cat]
+        if {$r ne ""} {lappend argv -v $r}
+        lappend argv $operand
+        set label "$file ([expr {$r eq "" ? "HEAD" : $r}])"
+    } elseif {[info exists ::env(CLEARCASE_ROOT)]} {
+        if {$r ne ""} {error "ClearCase explicit revision retrieval is not supported; predecessor comparison only."}
+        set backend clearcase
+        set argv [list [hlt:vcsExecutable cleartool] ls -s $operand]
+        set label "$file (ClearCase predecessor)"
+    } else {error "File is not part of a supported revision control system."}
+    hlt:validateArgv $argv
+    return [dict create backend $backend argv $argv directory $workdir label $label]
+}
+proc hlt:normalizePvcsBytes {bytes} {
+    # PVCS historically emits CR-CR-LF. Do not drop blank lines or
+    # synthesize final newline as the old line-loop filter did.
+    return [string map [list "\r\r\n" "\r\n"] $bytes]
+}
+proc hlt:writeRevisionCapture {spec expected} {
+    global g
+    set path [dict get $expected path]
+    set owned 0
+    foreach allocated $g(tempfiles) {
+        if {[file normalize $allocated] eq $path} {set owned 1;break}
+    }
+    if {!$owned || ![dict get $expected exists] || [dict get $expected bytes] ne ""} {
+        error "Revision output must be an empty owned comparison temp file."
+    }
+    if {![::spectral_tk_source_guard::same $expected [::spectral_tk_source_guard::rawSnapshot $path 0 134217728]]} {
+        error "Revision output changed before retrieval."
+    }
+    lassign [hlt:run-in-directory [dict get $spec argv] [dict get $spec directory]] stdout stderr status
+    if {$status!=0} {
+        error "Revision retrieval failed (status $status): [encoding convertfrom [encoding system] $stderr]"
+    }
+    if {$stderr ne ""} {
+        # Legacy VCS tools can report progress on stderr with success.
+        # Preserve exact stdout, not stderr/progress mixed into a file.
+        debug-info "Revision retrieval diagnostic: [encoding convertfrom [encoding system] $stderr]"
+    }
+    if {[dict get $spec backend] eq "pvcs"} {set stdout [hlt:normalizePvcsBytes $stdout]}
+    ::spectral_tk_source_guard::replaceRaw $expected $stdout 134217728
+    return $path
+}
+proc hlt:clearcasePredecessor {spec file} {
+    set argv [dict get $spec argv]
+    lassign [hlt:run-command-argv $argv] stdout stderr status
+    if {$status!=0} {error "ClearCase ls failed."}
+    set listing [string trim [encoding convertfrom [encoding system] $stdout]]
+    if {![regexp {\A(.+)/([^/]+)\Z} $listing -> path checkedout]} {error "Cannot parse ClearCase path and revision."}
+    lassign [hlt:run-command-argv [list [lindex $argv 0] lshistory -last 50 [hlt:vcsOperand $file]]] stdout stderr status
+    if {$status!=0} {error "ClearCase history failed."}
+    set exact ""
+    if {$checkedout eq "CHECKEDOUT" || $checkedout eq "0"} {
+        if {$checkedout eq "0"} {set path [file dirname $path]}
+    } elseif {[regexp {\A[1-9][0-9]{0,8}\Z} $checkedout]} {
+        set exact "$path/[expr {$checkedout-1}]"
+    } else {error "Invalid ClearCase predecessor revision."}
+    set prefix "$path/"
+    foreach line [split [encoding convertfrom [encoding system] $stdout] "\n"] {
+        if {![regexp {create version "([^"]+)"} $line -> version]} continue
+        if {$exact ne ""} {
+            if {$version eq $exact} {return $version}
+        } elseif {[string first $prefix $version]==0 &&
+            [string first "/" [string range $version [string length $prefix] end]]<0} {
+            return $version
         }
     }
-    return $result
+    error "Cannot find a literal ClearCase predecessor path."
+}
+proc get-file-rev {f index {r ""}} {
+    global finfo
+    if {[catch {
+        set spec [hlt:revisionSpec $f $r]
+        if {[dict get $spec backend] eq "clearcase"} {
+            set path [hlt:clearcasePredecessor $spec $f]
+        } else {
+            # Historical HLT captures retain known document type.
+            set suffix [expr {[regexp -nocase {\.hlt$} $f] ? ".hlt" : ""}]
+            set temp [tmpfile $index $suffix]
+            set expected [::spectral_tk_source_guard::rawSnapshot $temp 0 134217728]
+            set path [hlt:writeRevisionCapture $spec $expected]
+        }
+        set provenance [dict create physical [file normalize $path] locator $f revision $r backend [dict get $spec backend]]
+        set label [dict get $spec label]
+        if {[info exists finfo(userlbl,$index)] && $finfo(userlbl,$index) ne ""} {
+            set label $finfo(userlbl,$index)
+        }
+    } msg]} {
+        do-error "Cannot retrieve revision of '$f': $msg"
+        return 1
+    }
+    # Bind only after exact successful retrieval. Existing comparison
+    # identity stays unchanged if the child or verified output failed.
+    set finfo(pth,$index) $path
+    set finfo(tmp,$index) 1
+    set finfo(revision,$index) $provenance
+    set finfo(lbl,$index) $label
+    return 0
 }
 
 ###############################################################################
@@ -1099,6 +1248,7 @@ proc get-file {f index} {
     }
     set finfo(pth,$index) "$f"
     set finfo(tmp,$index) 0
+    unset -nocomplain finfo(revision,$index)
     return 0
 }
 
@@ -1180,7 +1330,7 @@ proc commandline {} {
                 incr argindex
             }
         "^-" {
-                append opts(diffcmd) " $arg "
+                lappend opts(diffcmd) $arg
             }
         default {
                 incr pths
@@ -1284,15 +1434,15 @@ proc assemble-args {} {
             #  tkdiff -rREV1 -rREV2 FILE
             ############################################################
             set f $finfo(f,1)
-            get-file-rev "$f" 1 "$finfo(revs,1)"
-            get-file-rev "$f" 2 "$finfo(revs,2)"
+            if {[get-file-rev "$f" 1 "$finfo(revs,1)"]} {return 1}
+            if {[get-file-rev "$f" 2 "$finfo(revs,2)"]} {return 1}
 
         } elseif {$revs == 1 && $pths == 1} {
             ############################################################
             #  tkdiff -rREV FILE
             ############################################################
             set f $finfo(f,1)
-            get-file-rev "$f" 1 "$finfo(revs,1)"
+            if {[get-file-rev "$f" 1 "$finfo(revs,1)"]} {return 1}
             if {[get-file "$f" 2]} {return}
 
         } elseif {$revs == 0 && $pths == 2} {
@@ -1313,12 +1463,12 @@ proc assemble-args {} {
 
             # Maybe they're Subversion URL paths, not local files
             if {[regexp {://} $f1]} {
-                get-file-rev "$f1" 1
+                if {[get-file-rev "$f1" 1]} {return 1}
             } else {
                 if {[get-file "$f1" 1]} {return}
             }
             if {[regexp {://} $f2]} {
-                get-file-rev "$f2" 2
+                if {[get-file-rev "$f2" 2]} {return 1}
             } else {
                 if {[get-file "$f2" 2]} {return}
             }
@@ -1329,7 +1479,7 @@ proc assemble-args {} {
             #  tkdiff FILE
             ############################################################
             set f $finfo(f,1)
-            get-file-rev "$f" 1
+            if {[get-file-rev "$f" 1]} {return 1}
             if {[get-file "$f" 2]} {return}
 
         } else {
@@ -1353,6 +1503,14 @@ proc assemble-args {} {
     #    set path          [file dirname          $finfo(pth,1)]
     set path [pwd]
     set suffix [file extension $finfo(pth,1)]
+    if {[info exists finfo(revision,1)]} {
+        # Original locator is display/name provenance, not a local
+        # reference resolution path. Use basename for default output.
+        set original [file tail [dict get $finfo(revision,1) locator]]
+        set rootname [file rootname $original]
+        set suffix [file extension $original]
+    }
+    if {[merge-is-hlt-mode]} {set suffix .hlt}
     if {! $g(mergefileset)} {
         set g(mergefile) [file join $path "${rootname}-merge$suffix"]
     }
@@ -4216,6 +4374,349 @@ proc merge-is-hlt-mode {} {
     return [expr {[hlt:is_file $finfo(pth,1)] || [hlt:is_file $finfo(pth,2)]}]
 }
 
+# Review input snapshots are byte/identity authorities, not cached mtimes.
+# They are populated before comparison; reads for merge choices come from
+# these snapshots, while every choice/write rechecks living disk revisions.
+proc hlt:reviewPaths {} {
+    global g finfo
+    set paths [dict create left $finfo(pth,1) right $finfo(pth,2)]
+    if {[info exists g(ancfileset)] && $g(ancfileset)} {dict set paths ancestor $g(ancfile)}
+    return $paths
+}
+
+proc hlt:beginReview {} {
+    global g
+    set g(hltReviewReady) 0
+    set g(diffReviewReady) 0
+    set g(hltReviewInputs) {}
+    set g(hltReviewTargets) {}
+    set g(hltReviewTargetError) ""
+    set g(hltReviewWarnings) {}
+    set g(hltReviewSideRendered) {}
+    set g(hltReviewPadding) {}
+    set g(hltReviewEffective) {}
+    set limit $::spectral_tk_source_guard::MAX_HLT_BYTES
+    foreach {role path} [hlt:reviewPaths] {
+        set snap [::spectral_tk_source_guard::rawSnapshot $path 0 $limit]
+        set raw [::spectral_tk_source_guard::decode [dict get $snap bytes]]
+        dict set snap raw $raw
+        dict set snap logical [::spectral_tk_source_guard::logical $raw]
+        set revision [hlt:revisionContext $path]
+        dict set snap revisionContext $revision
+        if {$revision ne "" && [hlt:is_file $path]} {
+            dict set snap historicalPathTokens [hlt:historicalPathTokens [dict get $snap logical]]
+        } else {
+            dict set snap historicalPathTokens {}
+        }
+        dict set snap documentMetadata [hlt:captureMetadata $path [dict get $snap logical]]
+        dict set g(hltReviewInputs) $role $snap
+    }
+    set g(hltDocumentMetadata) [hlt:metadataReviewPlan $g(hltReviewInputs)]
+    set g(hltMetadataChoice) [dict get $g(hltDocumentMetadata) defaultChoice]
+    set g(hltMetadataExplicit) 0
+    set g(hltMetadataManual) {}
+    hlt:metadataStatus
+    # A preselected output (CLI or New Diff) is bound before reviewing.
+    # Invalid output should not prevent inspecting inputs, but Save refuses.
+    if {[info exists g(mergefileset)] && $g(mergefileset)} {
+        if {[catch {hlt:bindMergeTarget $g(mergefile)} msg]} {set g(hltReviewTargetError) $msg}
+    }
+}
+
+proc hlt:verifyReviewInputs {{requireReady 1}} {
+    global g
+    if {![info exists g(hltReviewInputs)] || ($requireReady && (![info exists g(hltReviewReady)] || !$g(hltReviewReady)))} {
+        error "No verified comparison revision; recompute the comparison before writing."
+    }
+    if {$requireReady && [info exists g(hltReviewWarnings)] && [llength $g(hltReviewWarnings)]} {
+        error "A comparison input did not render verifiably; review raw evidence and recompute after correction."
+    }
+    if {$requireReady} {hlt:verifyMetadataEvidence}
+    if {$requireReady && [hlt:historicalReviewBlocked]} {
+        error "Historical HLT references are unresolved. Keep the raw revision; no merge or side write is authorized."
+    }
+    set paths [hlt:reviewPaths]
+    if {[lsort [dict keys $paths]] ne [lsort [dict keys $g(hltReviewInputs)]]} {
+        error "The comparison input set changed; recompute the comparison."
+    }
+    set limit $::spectral_tk_source_guard::MAX_HLT_BYTES
+    foreach {role path} $paths {
+        set expected [dict get $g(hltReviewInputs) $role]
+        if {[dict get $expected revisionContext] ne [hlt:revisionContext $path]} {
+            error "The $role historical provenance changed; recompute the comparison."
+        }
+        set now [::spectral_tk_source_guard::rawSnapshot $path 0 $limit]
+        if {![::spectral_tk_source_guard::same $expected $now]} {
+            error "The $role comparison input changed outside Spectral. Keep this draft and recompute the comparison before writing."
+        }
+    }
+    return 1
+}
+
+proc hlt:reviewSnapshot {path} {
+    global g
+    set normal [file normalize $path]
+    if {[info exists g(hltReviewInputs)]} {
+        dict for {role snap} $g(hltReviewInputs) {
+            if {[dict get $snap path] eq $normal} {return $snap}
+        }
+    }
+    error "No captured revision for this comparison input."
+}
+proc hlt:readReviewInput {path} {
+    return [dict get [hlt:reviewSnapshot $path] logical]
+}
+proc hlt:reviewTempInput {path {logical 0}} {
+    set snap [hlt:reviewSnapshot $path]
+    set bytes [dict get $snap bytes]
+    if {$logical} {
+        set bytes [encoding convertto utf-8 [dict get $snap logical]]
+    }
+    return [hlt:materializeReviewBytes hltinput $bytes]
+}
+# Temp projections are individually captured and verified too. Use
+# the existing owned exclusive tmpfile allocation and guarded
+# byte replacement, never reopen a mutable symlink for truncation.
+proc hlt:materializeReviewBytes {label bytes} {
+    global g
+    set limit 134217728
+    set temp [tmpfile $label]
+    set empty [::spectral_tk_source_guard::rawSnapshot $temp 0 $limit]
+    if {[dict get $empty bytes] ne ""} {error "Review temporary file was not empty."}
+    lassign [::spectral_tk_source_guard::replaceRaw $empty $bytes $limit] outcome result
+    if {[dict get $result bytes] ne $bytes} {error "Effective review file did not verify."}
+    dict set g(hltReviewEffective) [dict get $result path] $result
+    return $temp
+}
+proc hlt:verifyEffectiveInputs {} {
+    global g
+    if {![info exists g(hltReviewEffective)]} {error "No captured comparison operands."}
+    dict for {path expected} $g(hltReviewEffective) {
+        if {![::spectral_tk_source_guard::same $expected [::spectral_tk_source_guard::rawSnapshot $path 0 134217728]]} {
+            error "An effective comparison input changed during review. Recompute."
+        }
+    }
+    return 1
+}
+
+# Alignment is a display artefact, not material source. The exact
+# expected count is created by this review's actual add-lines calls.
+# Reject changed/deleted/non-LF alignment rather than guess intent.
+proc hlt:paddingCount {widget} {
+    global g
+    if {[info exists g(hltReviewPadding)] && [dict exists $g(hltReviewPadding) $widget]} {
+        return [dict get $g(hltReviewPadding) $widget]
+    }
+    return 0
+}
+proc hlt:paddingRanges {widget} {
+    set expected [hlt:paddingCount $widget]
+    if {!$expected} {return {}}
+    set ranges [$widget tag ranges hltdiff_padding]
+    if {[llength $ranges]%2} {error "Invalid alignment tag ranges."}
+    set total 0
+    set prev 1.0
+    foreach {a b} $ranges {
+        if {[$widget compare $a < $prev] || ![$widget compare $a < $b] ||
+            [$widget compare $b > end-1c]} {
+            error "Alignment padding is no longer verifiable; keep your draft and recompute."
+        }
+        set pad [$widget get $a $b]
+        if {$pad eq "" || [string trim $pad "\n"] ne ""} {
+            error "An alignment placeholder was edited. Keep your draft; edit actual source lines or use a separate editor."
+        }
+        incr total [string length $pad]
+        set prev $b
+    }
+    if {$total!=$expected} {
+        error "Alignment placeholders changed. Keep your draft and recompute before saving."
+    }
+    return $ranges
+}
+proc hlt:plainSideProjection {widget} {
+    set ranges [hlt:paddingRanges $widget]
+    set out ""
+    set cursor 1.0
+    foreach {a b} $ranges {
+        append out [$widget get $cursor $a]
+        set cursor $b
+    }
+    append out [$widget get $cursor end-1c]
+    return $out
+}
+proc hlt:sealReview {} {
+    global g w hlt_unverified_render
+    hlt:verifyReviewInputs 0
+    hlt:verifyEffectiveInputs
+    hlt:verifyMetadataEvidence
+    if {[hlt:historicalReviewBlocked]} {error "Historical HLT references remain unresolved; no verified review."}
+    set g(hltReviewSideRendered) {}
+    foreach {role side} {left LeftText right RightText} {
+        set snap [dict get $g(hltReviewInputs) $role]
+        set path [dict get $snap path]
+        if {![info exists w($side)] || ![winfo exists $w($side)] || [info exists hlt_unverified_render($w($side))]} continue
+        if {[hlt:is_file $path]} {
+            if {[catch {hlt:paddingRanges $w($side);set rendered [hlt:renderedSerialization $w($side) $path]}]} continue
+        } else {
+            if {[catch {set rendered [hlt:plainSideProjection $w($side)]}]} continue
+            if {$rendered ne [dict get $snap logical]} continue
+        }
+        dict set g(hltReviewSideRendered) $role $rendered
+    }
+    set g(hltReviewReady) 1
+    set g(diffReviewReady) 1
+}
+
+proc hlt:bindMergeTarget {target} {
+    global g
+    if {[merge-is-hlt-mode] != [hlt:is_file $target]} {
+        if {[merge-is-hlt-mode]} {error "HLT merge output must use a distinct .hlt filename, never compiler-visible plain source."}
+        error "Plain merge output must use a distinct ordinary filename, not .hlt."
+    }
+    set limit $::spectral_tk_source_guard::MAX_HLT_BYTES
+    # Inspect the supplied path before any normalization, refusing links.
+    set snap [::spectral_tk_source_guard::rawSnapshot $target 1 $limit]
+    set path [dict get $snap path]
+    dict for {role input} $g(hltReviewInputs) {
+        if {$path eq [dict get $input path] ||
+            ([dict get $snap exists] && [lrange [dict get $snap identity] 0 1] eq [lrange [dict get $input identity] 0 1])} {
+            error "Merge output aliases a reviewed input. Choose a distinct output file."
+        }
+    }
+    if {[dict exists $g(hltReviewTargets) $path]} {
+        set expected [dict get $g(hltReviewTargets) $path]
+        if {![::spectral_tk_source_guard::same $expected $snap]} {
+            error "The selected merge output changed outside Spectral. Choose a different output or recompute the comparison."
+        }
+    } else {
+        dict set g(hltReviewTargets) $path $snap
+    }
+    set g(hltReviewTargetError) ""
+    return $path
+}
+
+proc hlt:verifySideDrafts {} {
+    global g w
+    foreach {role side} {left LeftText right RightText} {
+        if {![info exists w($side)] || ![winfo exists $w($side)]} continue
+        if {![info exists g(hltReviewInputs)] || ![dict exists $g(hltReviewSideRendered) $role]} {
+            error "The $role side has no verified rendered review baseline."
+        }
+        set path [dict get $g(hltReviewInputs) $role path]
+        if {[hlt:sideData $role $w($side) $path] ne [dict get $g(hltReviewSideRendered) $role]} {
+            error "The $role review side has unsaved edits. Save that side explicitly and recompute before merging."
+        }
+    }
+    return 1
+}
+proc hlt:verifyMergePrecommit {target raw} {
+    global g w
+    hlt:verifyReviewInputs
+    hlt:verifySideDrafts
+    if {[file normalize $g(mergefile)] ne $target || [$w(mergeText) get 1.0 end-1c] ne $raw} {
+        error "Merge draft or output selection changed during preparation. No write."
+    }
+    if {[merge-is-hlt-mode]} {
+        hlt:metadataRequireResolution
+        lassign [merge-rendered-live] state live
+        if {$state eq "dirty"} {error "Rendered draft changed during save. No write."}
+    }
+}
+
+proc hlt:commitMerge {raw} {
+    global g finfo
+    hlt:verifyReviewInputs
+    hlt:verifySideDrafts
+    hlt:metadataRequireResolution
+    if {![hlt:is_file $g(mergefile)]} {error "HLT merge requires a distinct .hlt output, not plain source."}
+    if {[info exists g(hltReviewTargetError)] && $g(hltReviewTargetError) ne ""} {error $g(hltReviewTargetError)}
+    set target [file normalize $g(mergefile)]
+    if {![dict exists $g(hltReviewTargets) $target]} {
+        error "Select and bind a distinct .hlt output using Save before writing."
+    }
+    set expected [dict get $g(hltReviewTargets) $target]
+    # Revalidate caller's final component as well as normalized target.
+    if {![::spectral_tk_source_guard::same $expected [::spectral_tk_source_guard::rawSnapshot $g(mergefile) 1 $::spectral_tk_source_guard::MAX_HLT_BYTES]]} {
+        error "Merge output changed outside Spectral; original output left unchanged."
+    }
+    set candidate [hlt:rebaseStream $raw $finfo(pth,1) $target]
+    set bytes [encoding convertto utf-8 $candidate]
+    if {[::spectral_tk_source_guard::decode $bytes] ne $candidate} {error "Output UTF-8 did not verify."}
+    try {
+        lassign [::spectral_tk_source_guard::replaceRaw $expected $bytes $::spectral_tk_source_guard::MAX_HLT_BYTES             [list hlt:verifyMergePrecommit $target $raw]] outcome result
+        dict set g(hltReviewTargets) $target $result
+        return $outcome
+    } trap {SPECTRAL SAVE_UNCONFIRMED} {msg opts} {
+        set g(hltReviewReady) 0
+        return -options $opts $msg
+    }
+}
+
+proc hlt:sideData {role widget path} {
+    global g hlt_unverified_render
+    if {[info exists hlt_unverified_render($widget)] || ![dict exists $g(hltReviewSideRendered) $role]} {
+        error "This side has no verified rendered baseline; keep its original and recompute."
+    }
+    if {[hlt:is_file $path]} {
+        hlt:paddingRanges $widget
+        set data [hlt:renderedSerialization $widget $path]
+        if {[hlt:paddingCount $widget] && $data ne [dict get $g(hltReviewSideRendered) $role]} {
+            error "Edited HLT side contains visual alignment placeholders. Save a reviewed merge or edit the original in the rich editor; no padded HLT write."
+        }
+        lassign [hlt:validate_span_structure $data] ok msg
+        if {!$ok} {error "Invalid HLT span structure: $msg"}
+        lassign [hlt:validate_style_consistency $data] ok msg
+        if {!$ok} {error $msg}
+        return $data
+    }
+    return [hlt:plainSideProjection $widget]
+}
+proc hlt:verifySidePrecommit {role fileno widget path intended} {
+    global finfo
+    hlt:verifyReviewInputs
+    if {$finfo(tmp,$fileno) || [file normalize $finfo(pth,$fileno)] ne $path ||
+        [hlt:sideData $role $widget $path] ne $intended} {
+        error "Side path or live edits changed during preparation; no write."
+    }
+}
+proc hlt:commitSide {role fileno widget} {
+    global g finfo
+    hlt:verifyReviewInputs
+    if {$finfo(tmp,$fileno)} {error "Temporary comparison sides cannot be saved in place."}
+    set expected [dict get $g(hltReviewInputs) $role]
+    set path [dict get $expected path]
+    if {[file normalize $finfo(pth,$fileno)] ne $path} {error "Side path changed."}
+    set data [hlt:sideData $role $widget $path]
+    if {$data eq [dict get $g(hltReviewSideRendered) $role]} {
+        # The native serializer may normalize old P styles, metadata and EOL.
+        # Unchanged rendered state must return exact input bytes, not that
+        # serializer's output.
+        set bytes [dict get $expected bytes]
+    } elseif {[hlt:is_file $path]} {
+        set candidate [hlt:reconcileRenderedMetadata [dict get $expected logical] [dict get $g(hltReviewSideRendered) $role] $data]
+        set bytes [encoding convertto utf-8 $candidate]
+        if {[::spectral_tk_source_guard::decode $bytes] ne $candidate} {error "HLT candidate UTF-8 did not verify."}
+    } else {
+        # Mixed comparison plain source uses the ordinary exact-EOL planner.
+        set bytes [::spectral_tk_source_guard::planBytes $expected $data]
+    }
+    try {
+        lassign [::spectral_tk_source_guard::replaceRaw $expected $bytes $::spectral_tk_source_guard::MAX_HLT_BYTES             [list hlt:verifySidePrecommit $role $fileno $widget $path $data]] outcome result
+        if {$outcome ne "already-current"} {
+            # Selected diff chunks now belong to a different source version.
+            # No silently adjusted stale choices. A fresh comparison is needed.
+            set g(hltReviewReady) 0
+            set g(diffReviewReady) 0
+            dict set g(hltReviewSideRendered) $role $data
+        }
+        return $outcome
+    } trap {SPECTRAL SAVE_UNCONFIRMED} {msg opts} {
+        set g(hltReviewReady) 0
+        set g(diffReviewReady) 0
+        return -options $opts $msg
+    }
+}
+
 proc merge-rendered-create-window {} {
     # Rendered merge pane is embedded inside .merge.
     global w
@@ -4224,90 +4725,106 @@ proc merge-rendered-create-window {} {
     }
 }
 
-proc merge-rendered-refresh {} {
-    global w finfo
-
-    if {![merge-is-hlt-mode]} {
-        return
-    }
-    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)]} {
-        return
-    }
+# Raw and rendered drafts are independent until explicitly synchronized.
+# Compare the live semantic serialization, not just Tk's modified flag:
+# tag/attachment changes may not set the text modified flag.
+proc merge-rendered-live {} {
+    global w g finfo
     if {![info exists w(mergeRenderedText)] || ![winfo exists $w(mergeRenderedText)]} {
-        return
+        return [list absent ""]
     }
+    if {![info exists g(mergeRenderedMode)]} {return [list absent ""]}
+    if {$g(mergeRenderedMode) eq "fallback"} {return [list fallback ""]}
+    if {![info exists g(mergeRenderedSnapshot)]} {error "Rendered merge has no verified baseline."}
+    set live [hlt:renderedSerialization $w(mergeRenderedText) $finfo(pth,1)]
+    return [list [expr {$live eq $g(mergeRenderedSnapshot) ? "clean" : "dirty"}] $live]
+}
 
+proc merge-rendered-can-replace {} {
+    if {[catch {lassign [merge-rendered-live] state live} msg]} {
+        do-error "Cannot verify the rendered draft: $msg"
+        return 0
+    }
+    if {$state eq "dirty"} {
+        do-error "Rendered merge contains unsynchronized edits. Use <-- to sync them to raw before continuing."
+        return 0
+    }
+    return 1
+}
+
+proc merge-confirm-raw-replace {reason} {
+    global w g
+    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)] ||
+        ![info exists g(mergeRawAutomatic)]} {return 1}
     set raw [$w(mergeText) get 1.0 end-1c]
+    if {$raw eq $g(mergeRawAutomatic)} {return 1}
+    set decision [tk_messageBox -type yesno -icon warning -default no -title "Replace reviewed raw merge?" -message "$reason will replace your manually edited or synchronized raw merge. Save a copy first if you want to keep it. Continue?"]
+    if {$decision ne "yes"} {return 0}
+    if {![winfo exists $w(mergeText)] || [$w(mergeText) get 1.0 end-1c] ne $raw} {
+        do-error "The raw draft changed during confirmation. Keep it and choose again."
+        return 0
+    }
+    return 1
+}
+
+proc merge-confirm-abandon {action} {
+    global g w
+    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)]} {return 1}
+    set raw [$w(mergeText) get 1.0 end-1c]
+    set touched [expr {([info exists g(mergeRawAutomatic)] && $raw ne $g(mergeRawAutomatic)) ||
+        ([info exists g(mergeChoiceTouched)] && $g(mergeChoiceTouched))}]
+    set unsaved [expr {$touched && (![info exists g(mergeRawSaved)] || $raw ne $g(mergeRawSaved))}]
+    if {![merge-is-hlt-mode] && $touched && !$unsaved} {
+        # A logical draft can compare equal despite a different
+        # choice of physical separators. Never infer saved bytes.
+        if {![info exists g(mergePlainSavedBytes)] ||
+            [catch {set candidate [::spectral_tk_source_guard::planBytes $g(mergePlainAutomatic) $raw]}] ||
+            $candidate ne $g(mergePlainSavedBytes)} {set unsaved 1}
+    }
+    if {[merge-is-hlt-mode] && ([catch {lassign [merge-rendered-live] state live}] || $state eq "dirty")} {set unsaved 1}
+    if {[info exists g(hltReviewInputs)] && [catch {hlt:verifySideDrafts}]} {set unsaved 1}
+    if {!$unsaved} {return 1}
+    return [expr {[tk_messageBox -type yesno -icon warning -default no -title "Discard unsaved merge edits?" -message "The merge contains unsaved choices, raw edits, or unsynchronized rendered edits. $action without keeping them?"] eq "yes"}]
+}
+
+proc merge-confirm-exit {} {return [merge-confirm-abandon "Exit"]}
+
+proc merge-rendered-refresh {{explicitReplace 0}} {
+    global w finfo g hlt_unverified_render
+    if {![merge-is-hlt-mode]} {return 1}
+    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)] ||
+        ![info exists w(mergeRenderedText)] || ![winfo exists $w(mergeRenderedText)]} {return 1}
+    if {!$explicitReplace && ![merge-rendered-can-replace]} {return 0}
+    set raw [$w(mergeText) get 1.0 end-1c]
+    if {!$explicitReplace && [info exists g(mergeRenderedRaw)] && $raw eq $g(mergeRenderedRaw)} {return 1}
     set rt $w(mergeRenderedText)
     $rt configure -state normal
     $rt delete 1.0 end
-
+    set hlt_unverified_render($rt) 1
+    set g(mergeRenderedRaw) $raw
+    set g(mergeRenderedMode) fallback
+    unset -nocomplain g(mergeRenderedSnapshot)
     if {[catch {
-        set save $raw
-        lassign [hlt:validate_span_structure $save] span_ok span_msg
-        if {!$span_ok} {
-            # Rebuild canonical stream from current merge choices.
-            set rebuilt [merge-build-hlt-stream]
-            lassign [hlt:validate_span_structure $rebuilt] rebuilt_ok rebuilt_msg
-            if {$rebuilt_ok} {
-                set save $rebuilt
-            } else {
-                lassign [hlt:heal_span_structure $save] healed fixes
-                lassign [hlt:validate_span_structure $healed] healed_ok healed_msg
-                if {!$healed_ok} {
-                    error "invalid merge span structure: $span_msg (rebuilt invalid: $rebuilt_msg; healing failed: $healed_msg)"
-                }
-                set save $healed
-            }
-        }
-        hlt:restore $rt $save loadingFromFile $finfo(pth,1)
+        hlt:resetRenderedStyles $rt
+        if {[hlt:historicalReviewBlocked]} {error "Historical HLT references are unresolved. Raw evidence only; no attachment was loaded."}
+        lassign [hlt:validate_span_structure $raw 1] span_ok span_msg
+        if {!$span_ok} {error "invalid merge span structure: $span_msg"}
+        lassign [hlt:validate_style_consistency $raw] style_ok style_msg
+        if {!$style_ok} {error $style_msg}
+        hlt:restore $rt $raw loadingFromFile $finfo(pth,1)
+        set g(mergeRenderedSnapshot) [hlt:renderedSerialization $rt $finfo(pth,1)]
+        set g(mergeRenderedMode) verified
     } emsg]} {
-        # If merge stream is not valid HLT, still show a useful rendered/plain
-        # projection from current merge selections.
-        set projected [merge-rendered-plain]
-        if {$projected eq ""} {
-            $rt insert 1.0 "Rendered preview unavailable for current merge stream.\n\n$emsg\n\nRaw merge content:\n$raw"
-        } else {
-            $rt insert 1.0 $projected
-        }
+        set hlt_unverified_render($rt) 1
+        $rt delete 1.0 end
+        $rt insert 1.0 "Rendered preview unavailable for current raw merge.\n\n$emsg\n\nRaw merge content:\n$raw"
+        $rt configure -state disabled
     }
+    return 1
 }
 
 proc merge-rendered-plain {} {
-    global w g
-
-    if {![info exists w(LeftText)] || ![info exists w(RightText)]} {
-        return ""
-    }
-    set leftLines [split [$w(LeftText) get 1.0 end-1c] "\n"]
-    set rightLines [split [$w(RightText) get 1.0 end-1c] "\n"]
-    set merged $leftLines
-
-    for {set i $g(count)} {$i >= 1} {incr i -1} {
-        if {![info exists g(scrdiff,$i)]} {
-            continue
-        }
-        foreach {thisdiff s1 e1 s2 e2 type} $g(scrdiff,$i) { }
-        set choice 1
-        catch {set choice $g(merge$i)}
-
-        set lstart [expr {$s1 - 1}]
-        set lend [expr {$e1 - 1}]
-        set rstart [expr {$s2 - 1}]
-        set rend [expr {$e2 - 1}]
-
-        set lchunk [lrange $leftLines $lstart $lend]
-        set rchunk [lrange $rightLines $rstart $rend]
-
-        switch -- $choice {
-        2 { set repl $rchunk }
-        12 { set repl [concat $lchunk $rchunk] }
-        21 { set repl [concat $rchunk $lchunk] }
-        default { set repl $lchunk }
-        }
-        set merged [lreplace $merged $lstart $lend {*}$repl]
-    }
-    return [join $merged "\n"]
+    return [dict get [plain:buildMerge] logical]
 }
 
 proc merge-show-rendered {} {
@@ -4326,122 +4843,87 @@ proc merge-show-rendered {} {
 }
 
 proc merge-sync-rendered-to-raw {} {
-    global w finfo
-    if {![merge-is-hlt-mode]} {
-        return
-    }
-    if {![info exists w(mergeRenderedText)] || ![winfo exists $w(mergeRenderedText)]} {
-        return
-    }
-    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)]} {
-        return
-    }
-    set srcfile ""
-    catch {set srcfile $finfo(pth,1)}
+    global w finfo g
+    if {![merge-is-hlt-mode]} {return 0}
+    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)]} {return 0}
     if {[catch {
-        set save [hlt:save $w(mergeRenderedText) 1.0 end savingToFile $srcfile]
-        lassign [hlt:validate_span_structure $save] ok msg
-        if {!$ok} {
-            error $msg
+        lassign [merge-rendered-live] state live
+        if {$state ni {clean dirty}} {error "No verified rendered draft to synchronize."}
+        if {$state eq "clean"} {return 1}
+        set raw [$w(mergeText) get 1.0 end-1c]
+        set beforeRaw $g(mergeRenderedRaw)
+        set beforeNative $g(mergeRenderedSnapshot)
+        if {![info exists g(mergeRenderedRaw)] || $raw ne $g(mergeRenderedRaw)} {
+            if {[tk_messageBox -type yesno -icon warning -default no -title "Replace raw draft?" -message "Both panes have edits. Syncing rendered to raw will replace the raw edits. Copy them elsewhere first if you want to keep them. Continue?"] ne "yes"} {return 0}
         }
+        lassign [merge-rendered-live] currentState currentNative
+        if {[$w(mergeText) get 1.0 end-1c] ne $raw || $currentState ne "dirty" ||
+            $currentNative ne $live || $g(mergeRenderedRaw) ne $beforeRaw || $g(mergeRenderedSnapshot) ne $beforeNative} {
+            error "The raw or rendered draft changed during confirmation; no replacement."
+        }
+        set candidate [hlt:reconcileRenderedMetadata $beforeRaw $beforeNative $live]
+        lassign [hlt:validate_span_structure $candidate] ok msg
+        if {!$ok} {error $msg}
+        lassign [hlt:validate_style_consistency $candidate] ok msg
+        if {!$ok} {error $msg}
         $w(mergeText) configure -state normal
         $w(mergeText) delete 1.0 end
-        $w(mergeText) insert 1.0 $save
-    } emsg]} {
+        $w(mergeText) insert 1.0 $candidate
+        set g(mergeRenderedRaw) $candidate
+        set g(mergeRenderedSnapshot) $live
+    } emsg options]} {
+        if {[dict get $options -code] == 0} {return $emsg}
         do-error "Cannot sync rendered -> raw:\n\n$emsg"
+        return 0
     }
+    return 1
 }
 
 proc merge-sync-raw-to-rendered {} {
-    global w finfo
-    if {![merge-is-hlt-mode]} {
-        return
+    global g w
+    if {[catch {lassign [merge-rendered-live] state live} msg]} {
+        do-error "Cannot verify the rendered draft: $msg"
+        return 0
     }
-    if {![info exists w(mergeRenderedText)] || ![winfo exists $w(mergeRenderedText)]} {
-        return
+    if {$state eq "dirty"} {
+        set raw [$w(mergeText) get 1.0 end-1c]
+        set beforeNative $g(mergeRenderedSnapshot)
+        if {[tk_messageBox -type yesno -icon warning -default no -title "Replace rendered draft?" -message "Syncing raw to rendered will discard current unsynchronized rendered edits. Continue?"] ne "yes"} {return 0}
+        if {[catch {
+            lassign [merge-rendered-live] currentState currentLive
+            if {$currentState ne "dirty" || $currentLive ne $live || $g(mergeRenderedSnapshot) ne $beforeNative ||
+                [$w(mergeText) get 1.0 end-1c] ne $raw} {error "Draft changed during confirmation; no replacement."}
+        } msg]} {do-error $msg;return 0}
+        return [merge-rendered-refresh 1]
     }
-    if {![info exists w(mergeText)] || ![winfo exists $w(mergeText)]} {
-        return
-    }
-    set raw [$w(mergeText) get 1.0 end-1c]
-    set srcfile ""
-    catch {set srcfile $finfo(pth,1)}
-    if {[catch {
-        lassign [hlt:validate_span_structure $raw] ok msg
-        if {!$ok} {
-            error $msg
-        }
-        $w(mergeRenderedText) configure -state normal
-        $w(mergeRenderedText) delete 1.0 end
-        hlt:restore $w(mergeRenderedText) $raw loadingFromFile $srcfile
-    } emsg]} {
-        do-error "Cannot sync raw -> rendered:\n\n$emsg"
-    }
+    return [merge-rendered-refresh]
 }
 
-proc hlt:window_tokens_from_widget {btn} {
-    global finfo
-    set payload [hlt:get_file_button_payload $btn]
-    if {$payload ne ""} {
-        set ftype [lindex $payload 0]
-        set fname [lindex $payload 1]
-        set tokenValue [lindex $payload 2]
-        catch {set fname [hlt:relativize_path $finfo(pth,1) $fname]}
-        return [hlt:file_token_from_payload $ftype $fname $tokenValue]
-    }
-
-    set epayload [hlt:get_embedded_payload $btn]
-    if {$epayload ne ""} {
-        set ftype [lindex $epayload 0]
-        set data64 [binary encode base64 [lindex $epayload 1]]
-        set tokenValue [lindex $epayload 2]
-        return [hlt:embedded_token_from_payload $ftype $data64 $tokenValue]
-    }
-    return {}
+proc hlt:window_tokens_from_widget {btn {saveTarget ""}} {
+    hlt:atomToken window $btn $saveTarget
 }
-
 proc hlt:segment_plain {widget start end} {
     set out ""
-    set dump [$widget dump -text -window $start $end]
-    foreach {key value index} $dump {
+    foreach {key value index} [$widget dump -text -window -image $start $end] {
         switch -- $key {
-        text {
-                append out $value
-            }
-        window {
-                set pair [hlt:window_tokens_from_widget $value]
-                if {$pair ne ""} {
-                    append out [hlt:placeholder [lindex $pair 0] [lindex $pair 1]]
-                }
-            }
-        default {
-                # ignore others
+            text {append out $value}
+            window - image {
+                set pair [hlt:atomToken $key $value]
+                append out [hlt:placeholder [lindex $pair 0] [lindex $pair 1] [hlt:atomOrigin $value]]
             }
         }
     }
     return $out
 }
-
-proc hlt:segment_hlt {widget start end} {
+proc hlt:segment_hlt {widget start end {saveTarget ""}} {
     set out {}
-    set dump [$widget dump -text -window $start $end]
-    foreach {key value index} $dump {
+    foreach {key value index} [$widget dump -text -window -image $start $end] {
         switch -- $key {
-        text {
-                lappend out T $value
-            }
-        window {
-                set pair [hlt:window_tokens_from_widget $value]
-                if {$pair ne ""} {
-                    lappend out [lindex $pair 0] [lindex $pair 1]
-                }
-            }
-        default {
-                # ignore others
-            }
+            text {lappend out T $value}
+            window - image {lappend out {*}[hlt:atomToken $key $value $saveTarget]}
         }
     }
-    return [string trim $out]
+    return $out
 }
 
 proc merge-chunk-text {side startLine numLines} {
@@ -4456,16 +4938,10 @@ proc merge-chunk-text {side startLine numLines} {
         } else {
             set src $finfo(pth,2)
         }
-        return [hlt:file_line_chunk $src $startLine $numLines]
+        return [hlt:file_line_chunk $src $startLine $numLines $finfo(pth,1)]
     }
-    if {$side == 1} {
-        set tw $w(LeftText)
-    } else {
-        set tw $w(RightText)
-    }
-    set start "$startLine.0"
-    set end "$startLine.0+${numLines}lines"
-    return [$tw get $start $end]
+    set src $finfo(pth,$side)
+    return [::spectral_tk_source_guard::logical [plain:chunk [plain:records [dict get [hlt:reviewSnapshot $src] raw]] $startLine $numLines]]
 }
 
 proc merge-text-linecount {text} {
@@ -4600,17 +5076,14 @@ proc merge-highlight-rendered-choice {pos} {
 }
 
 proc hlt:file_line_count {fname} {
-    if {$fname eq "" || ![file exists $fname]} {
-        return 0
-    }
-    set cont [hlt:read_utf8_file $fname]
+    set cont [hlt:readReviewInput $fname]
     if {$cont eq ""} {
         return 0
     }
     if {[hlt:is_file $fname]} {
         if {![catch {
             set save [concat $cont]
-            set proj [hlt:to_plain_for_diff $save]
+            set proj [hlt:to_plain_for_diff $save $fname]
             set lines [split $proj "\n"]
         }]} {
             set n [llength $lines]
@@ -4631,8 +5104,26 @@ proc hlt:file_line_count {fname} {
 proc merge-build-hlt-stream {} {
     global g finfo
 
+    hlt:verifyReviewInputs
+    hlt:verifySideDrafts
     set left $finfo(pth,1)
     set right $finfo(pth,2)
+    set metadata [hlt:chosenMetadata]
+    set allLeft 1
+    for {set i 1} {$i <= $g(count)} {incr i} {
+        if {[info exists g(merge$i)] && $g(merge$i) != 1} {set allLeft 0;break}
+    }
+    # Whole-left is an exact material path, even if there are no
+    # logical material lines at all (metadata-only or empty styles).
+    if {$allLeft} {
+        set original [hlt:readReviewInput $left]
+        if {[hlt:is_file $left]} {
+            if {$metadata eq [dict get [hlt:documentMetadata $original] pairs]} {return $original}
+            return [hlt:attachMetadata $metadata [hlt:wholeMaterial $original]]
+        }
+        if {$original eq ""} {return $metadata}
+        return [hlt:attachMetadata $metadata [list T $original]]
+    }
     set leftTotal [hlt:file_line_count $left]
     set cursor 1
     set out ""
@@ -4661,14 +5152,14 @@ proc merge-build-hlt-stream {} {
                 append out [hlt:file_line_chunk $left $s1 $leftCount]
             }
         2 {
-                append out [hlt:file_line_chunk $right $s2 $rightCount]
+                append out [hlt:file_line_chunk $right $s2 $rightCount $left]
             }
         12 {
                 append out [hlt:file_line_chunk $left $s1 $leftCount]
-                append out [hlt:file_line_chunk $right $s2 $rightCount]
+                append out [hlt:file_line_chunk $right $s2 $rightCount $left]
             }
         21 {
-                append out [hlt:file_line_chunk $right $s2 $rightCount]
+                append out [hlt:file_line_chunk $right $s2 $rightCount $left]
                 append out [hlt:file_line_chunk $left $s1 $leftCount]
             }
         default {
@@ -4684,26 +5175,37 @@ proc merge-build-hlt-stream {} {
     if {$cursor <= $leftTotal} {
         append out [hlt:file_line_chunk $left $cursor [expr {$leftTotal - $cursor + 1}]]
     }
-    return [string trim $out]
+    return [hlt:attachMetadata $metadata [string trim $out]]
 }
 
 proc merge-refresh-hlt-text {} {
-    global w
-    set text [merge-build-hlt-stream]
+    global w g
+    if {![merge-rendered-can-replace] || ![merge-confirm-raw-replace "Changing merge choices"] || ![merge-rendered-can-replace]} {return 0}
+    if {[catch {set text [merge-build-hlt-stream]} msg]} {
+        do-error "Cannot build merge choices: $msg"
+        return 0
+    }
     $w(mergeText) configure -state normal
     $w(mergeText) delete 1.0 end
     $w(mergeText) insert 1.0 $text
+    set g(mergeRawAutomatic) $text
     merge-rendered-refresh
+    return 1
 }
 
-proc hlt:file_line_chunk {fname startLine numLines} {
+proc hlt:file_line_chunk {fname startLine numLines {saveTarget ""}} {
     if {$numLines <= 0} {
         return ""
     }
-    if {$fname eq "" || ![file exists $fname]} {
-        return ""
+    set cont [hlt:readReviewInput $fname]
+    # In mixed plain/HLT comparison, ordinary code is never Tcl-list
+    # token data, even if it happens to look like a valid HLT stream.
+    if {![hlt:is_file $fname]} {
+        set line 1
+        set text [hlt:text_lines_slice $cont $startLine [expr {$startLine+$numLines-1}] line]
+        if {$text eq ""} {return ""}
+        return "[list T $text] "
     }
-    set cont [hlt:read_utf8_file $fname]
     set chunk [hlt:extract_lines_from_stream $cont $startLine $numLines]
     if {$chunk eq "" && $numLines > 0} {
         # Fallback when stream->rendered line mapping yields no slice
@@ -4714,6 +5216,7 @@ proc hlt:file_line_chunk {fname startLine numLines} {
         set chunk [join [lrange $lines $from $to] "\n"]
     }
     if {$chunk ne ""} {
+        if {$saveTarget ne ""} {set chunk [hlt:rebaseStream $chunk $fname $saveTarget]}
         append chunk " "
     }
     return $chunk
@@ -4877,6 +5380,7 @@ proc merge-create-window {} {
     set w(merge) $top
 
     catch {destroy $top}
+    catch {destroy .mergeMetadata}
 
     toplevel $top
     set rx [winfo rootx .]
@@ -4890,20 +5394,35 @@ proc merge-create-window {} {
 
     wm group $top .
     wm title $top "$g(name) Merge Preview"
-
+    if {[merge-is-hlt-mode]} {
+        frame $top.metadata
+        label $top.metadata.status -textvariable g(hltMetadataStatus) -anchor w -justify left -wraplength 720
+        pack $top.metadata.status -side top -fill x
+        foreach {name label command} {
+            left "Use left metadata" {merge-select-document-metadata left}
+            right "Use right metadata" {merge-select-document-metadata right}
+            raw "Accept raw metadata" {merge-select-document-metadata raw}
+            inspect "Inspect metadata" merge-inspect-document-metadata
+        } {
+            button $top.metadata.$name -text $label -command $command
+            pack $top.metadata.$name -side left -padx 2
+        }
+        pack $top.metadata -side top -fill x -padx 10 -pady 4
+    }
     panedwindow $top.split -orient horizontal -sashrelief raised
     pack $top.split -side top -fill both -expand y -padx 10 -pady 10
 
     frame $top.raw -bd 1 -relief sunken
     frame $top.rendered -bd 1 -relief sunken
     $top.split add $top.raw -stretch always
-    $top.split add $top.rendered -stretch always
+    if {[merge-is-hlt-mode]} {$top.split add $top.rendered -stretch always}
 
     set w(mergeText) $top.raw.text
     set w(mergeVSB) $top.raw.vsb
     set w(mergeHSB) $top.raw.hsb
     set w(mergeRendered) $top
     set w(mergeRenderedText) $top.rendered.text
+    unset -nocomplain g(hltRenderDefaults,$w(mergeRenderedText))
     set w(mergeRenderedVSB) $top.rendered.vsb
     set w(mergeRenderedHSB) $top.rendered.hsb
     set w(mergeDismiss) $top.dismiss
@@ -4960,25 +5479,25 @@ proc merge-create-window {} {
           -command [list popup-merge merge-write-file]
         button $w(mergeWriteAndExit) -width 8 -text "Save & Exit" \
           -underline 8 -command {
-            popup-merge merge-write-file
-            exit
+            if {[popup-merge merge-write-file]} {exit}
         }
     } else {
         button $w(mergeWrite) -width 8 -text "Save..." -underline 0 \
           -command [list popup-merge merge-write-file]
         button $w(mergeWriteAndExit) -width 10 -text "Save & Exit..." \
           -underline 8 -command {
-            popup-merge merge-write-file
-            exit
+            if {[popup-merge merge-write-file]} {exit}
         }
     }
     button $w(mergeExit) -width 8 -text "Exit $g(name)" -underline 0 \
-      -command {exit}
+      -command do-exit
 
     pack $w(mergeDismiss) -side right -pady 5 -padx 10
-    pack $w(mergeRenderedBtn) -side right -pady 5 -padx 1
-    pack $w(mergeSyncToRawBtn) -side right -pady 5 -padx 1
-    pack $w(mergeSyncToRenderedBtn) -side right -pady 5 -padx 1
+    if {[merge-is-hlt-mode]} {
+        pack $w(mergeRenderedBtn) -side right -pady 5 -padx 1
+        pack $w(mergeSyncToRawBtn) -side right -pady 5 -padx 1
+        pack $w(mergeSyncToRenderedBtn) -side right -pady 5 -padx 1
+    }
     pack $w(mergeRecenter) -side right -pady 5 -padx 1
     pack $w(mergeWrite) -side right -pady 5 -padx 1
     pack $w(mergeWriteAndExit) -side right -pady 5 -padx 1
@@ -5022,25 +5541,166 @@ proc merge-create-window {} {
 # Read original file (Left window file) into merge preview window.
 # Not so good if it has changed.
 ###############################################################################
+
+# Physical line records preserve every original CRLF/LF/CR and
+# missing final newline. Logical LF is used solely for review geometry.
+proc plain:records {raw} {
+    set records [regexp -all -inline {[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$} $raw]
+    if {[join $records ""] ne $raw} {error "Plain source line records do not reconstruct exact text."}
+    if {[llength $records]>2000000} {error "Plain source has too many physical line records."}
+    return $records
+}
+proc plain:chunk {records start count} {
+    if {$count==0} {return ""}
+    if {$count<0 || $start<1 || $start+$count-1>[llength $records]} {
+        error "Plain merge hunk is outside the reviewed input."
+    }
+    return [join [lrange $records [expr {$start-1}] [expr {$start+$count-2}]] ""]
+}
+# Concatenate selected physical records without changing their
+# contents. Joining an unterminated record to another needs an LF
+# separator. CR followed by a separate empty LF record would
+# otherwise collapse into one CRLF; add LF at that boundary too.
+# These are explicit compound-choice separators, not Tk padding.
+proc plain:appendChunk {rawVar logicalLengthVar chunk} {
+    upvar 1 $rawVar raw $logicalLengthVar logicalLength
+    if {$chunk eq ""} {return}
+    if {$raw ne ""} {
+        set last [string index $raw end]
+        if {$last ni {"\r" "\n"}} {
+            append raw "\n";incr logicalLength
+        } elseif {$last eq "\r" && [string index $chunk 0] eq "\n"} {
+            append raw "\n"
+            # That extra byte completes the preceding CRLF, so it
+            # does not add a logical line beyond the two records.
+        }
+    }
+    append raw $chunk
+    incr logicalLength [string length [::spectral_tk_source_guard::logical $chunk]]
+}
+proc plain:buildMerge {} {
+    global g finfo
+    hlt:verifyReviewInputs
+    hlt:verifySideDrafts
+    set left [plain:records [dict get [hlt:reviewSnapshot $finfo(pth,1)] raw]]
+    set right [plain:records [dict get [hlt:reviewSnapshot $finfo(pth,2)] raw]]
+    set cursor 1
+    set raw "";set logicalLength 0;set hunks {}
+    for {set i 1} {$i<=$g(count)} {incr i} {
+        lassign $g(pdiff,$i) thisdiff s1 e1 s2 e2 type
+        set before [expr {$type eq "a" ? $s1-$cursor+1 : $s1-$cursor}]
+        if {$before<0} {error "Plain merge hunk order is not monotone."}
+        plain:appendChunk raw logicalLength [plain:chunk $left $cursor $before]
+        incr cursor $before
+        set n1 [diff-size $i 1];set n2 [diff-size $i 2]
+        set l [plain:chunk $left $s1 $n1];set r [plain:chunk $right $s2 $n2]
+        set start $logicalLength
+        set choice $g(merge$i)
+        switch -- $choice {
+            1 {plain:appendChunk raw logicalLength $l}
+            2 {plain:appendChunk raw logicalLength $r}
+            12 {plain:appendChunk raw logicalLength $l;plain:appendChunk raw logicalLength $r}
+            21 {plain:appendChunk raw logicalLength $r;plain:appendChunk raw logicalLength $l}
+            default {error "Unknown plain merge choice."}
+        }
+        dict set hunks $i [list $start $logicalLength]
+        incr cursor $n1
+    }
+    plain:appendChunk raw logicalLength [plain:chunk $left $cursor [expr {[llength $left]-$cursor+1}]]
+    set logical [::spectral_tk_source_guard::logical $raw]
+    if {[string length $logical]!=$logicalLength} {error "Plain output projection length did not verify."}
+    set bytes [encoding convertto utf-8 $raw]
+    if {[string length $bytes]>$::spectral_tk_source_guard::MAX_HLT_BYTES ||
+        [::spectral_tk_source_guard::decode $bytes] ne $raw} {error "Plain output bytes did not verify."}
+    return [dict create exists 1 raw $raw logical $logical bytes $bytes hunks $hunks]
+}
+proc plain:refreshMerge {} {
+    global g w
+    if {![merge-confirm-raw-replace "Changing merge choices"]} {return 0}
+    if {[catch {set candidate [plain:buildMerge]} msg]} {
+        do-error "Cannot build plain merge: $msg"
+        return 0
+    }
+    set text [dict get $candidate logical]
+    set widget $w(mergeText)
+    # No screen-coordinate text extraction, extra sentinel or
+    # synthetic source line. The automatic physical version is
+    # retained independently from the editable logical draft.
+    $widget configure -state normal
+    $widget delete 1.0 end
+    $widget insert 1.0 $text
+    if {[$widget get 1.0 end-1c] ne $text} {
+        unset -nocomplain g(mergePlainAutomatic)
+        do-error "Plain merge pane did not reproduce reviewed text. No save authorized."
+        return 0
+    }
+    set g(mergePlainAutomatic) $candidate
+    set g(mergeRawAutomatic) $text
+    dict for {i bounds} [dict get $candidate hunks] {
+        lassign $bounds a b
+        $widget mark set mark$i "1.0 + $a chars"
+        $widget mark gravity mark$i left
+        $widget mark set marke$i "1.0 + $b chars"
+        $widget mark gravity marke$i right
+        set g(mergeLines,$i) [merge-text-linecount [string range $text $a [expr {$b-1}]]]
+        if {$b>$a} {$widget tag add [hltdiff_tag difftag] mark$i marke$i}
+        if {$i==$g(pos) && $b>$a} {$widget tag add [hltdiff_tag currtag] mark$i marke$i}
+    }
+    return 1
+}
+proc plain:commitMerge {logical} {
+    global g
+    hlt:verifyReviewInputs
+    hlt:verifySideDrafts
+    if {[merge-is-hlt-mode] || [hlt:is_file $g(mergefile)]} {error "Plain merge requires a distinct ordinary output."}
+    if {[info exists g(hltReviewTargetError)] && $g(hltReviewTargetError) ne ""} {error $g(hltReviewTargetError)}
+    set target [file normalize $g(mergefile)]
+    if {![dict exists $g(hltReviewTargets) $target]} {
+        error "Select and bind a distinct plain output using Save before writing."
+    }
+    set expected [dict get $g(hltReviewTargets) $target]
+    set limit $::spectral_tk_source_guard::MAX_HLT_BYTES
+    if {![::spectral_tk_source_guard::same $expected [::spectral_tk_source_guard::rawSnapshot $g(mergefile) 1 $limit]]} {
+        error "Merge output changed outside Spectral; original output left unchanged."
+    }
+    if {![info exists g(mergePlainAutomatic)]} {error "No verified automatic physical merge exists."}
+    set bytes [::spectral_tk_source_guard::planBytes $g(mergePlainAutomatic) $logical]
+    try {
+        lassign [::spectral_tk_source_guard::replaceRaw $expected $bytes $limit [list hlt:verifyMergePrecommit $target $logical]] outcome result
+        dict set g(hltReviewTargets) $target $result
+        set g(mergePlainSavedBytes) $bytes
+        return $outcome
+    } trap {SPECTRAL SAVE_UNCONFIRMED} {msg opts} {
+        set g(hltReviewReady) 0;set g(diffReviewReady) 0
+        return -options $opts $msg
+    }
+}
+
 proc merge-read-file {} {
     debug-info "merge-read-file ()"
     global finfo
     global w
 
-    # hack; need to find a cleaner way...
+    # This routine creates a new review. Callers must guard an existing draft.
+    global g
+    unset -nocomplain g(mergePlainAutomatic) g(mergePlainSavedBytes) g(mergeRawAutomatic) g(mergeRawSaved) g(mergeChoiceTouched) g(mergeRenderedMode) g(mergeRenderedRaw) g(mergeRenderedSnapshot)
     catch {destroy .merge}
     merge-create-window
 
-    set hndl [open "$finfo(pth,1)" r]
+    if {[merge-is-hlt-mode]} {
+        set initial [hlt:readReviewInput $finfo(pth,1)]
+        if {![hlt:is_file $finfo(pth,1)]} {set initial [list T $initial]}
+    } else {
+        set initial [hlt:readReviewInput $finfo(pth,1)]
+    }
     $w(mergeText) configure -state normal
     $w(mergeText) delete 1.0 end
-    $w(mergeText) insert 1.0 [read $hndl]
-    close $hndl
+    $w(mergeText) insert 1.0 $initial
 
-    # If last line doesn't end with a newline, add one. Important when
-    # writing out the merge preview.
-    if {![regexp {\.0$} [$w(mergeText) index "end-1lines lineend"]]} {
-        $w(mergeText) insert end "\n"
+    # Never add text to the authoritative draft for Tk's sentinel.
+    set g(mergeRawAutomatic) [$w(mergeText) get 1.0 end-1c]
+    if {![merge-is-hlt-mode]} {
+        set g(mergePlainAutomatic) [hlt:reviewSnapshot $finfo(pth,1)]
     }
     merge-rendered-refresh
 }
@@ -5049,77 +5709,49 @@ proc merge-read-file {} {
 # Write merge preview to file
 ###############################################################################
 proc merge-write-file {} {
-    global g
-    global w
-    global finfo
-
-    set text [$w(mergeText) get 1.0 end-1lines]
+    global g w finfo
     if {[merge-is-hlt-mode]} {
-        # Prefer direct stream rebuild from merge choices so unsupported token
-        # types are preserved without a render->save normalization step.
-        set rebuilt ""
-        set rebuilt_ok 0
-        set rebuilt_msg ""
-        if {![catch {set rebuilt [merge-build-hlt-stream]} rerr]} {
-            lassign [hlt:validate_span_structure $rebuilt] rebuilt_ok rebuilt_msg
-        } else {
-            set rebuilt_msg $rerr
-        }
-        if {$rebuilt_ok} {
-            set text $rebuilt
-            if {[info exists w(mergeText)] && [winfo exists $w(mergeText)]} {
-                $w(mergeText) configure -state normal
-                $w(mergeText) delete 1.0 end
-                $w(mergeText) insert 1.0 $text
+        global hlt_unverified_render
+        foreach side {LeftText RightText} {
+            if {[info exists w($side)] && [info exists hlt_unverified_render($w($side))]} {
+                do-error "Cannot write HLT merge: a source side did not render verifiably; inspect raw evidence first."
+                return 0
             }
         }
-
-        set save $text
-        lassign [hlt:validate_span_structure $save] span_ok span_msg
+        if {![merge-rendered-can-replace]} {return 0}
+        # The exact reviewed raw pane is authoritative, including whitespace,
+        # opaque tokens and explicit manual corrections to automatic choices.
+        set text [$w(mergeText) get 1.0 end-1c]
+        lassign [hlt:validate_span_structure $text] span_ok span_msg
         if {!$span_ok} {
-            # Fallback path: attempt rendered-pane canonical save, then heal.
-            set renderedSaved 0
-            set canUseRendered [expr {[info exists g(count)] && $g(count) > 0 && \
-                [info exists finfo(pth,1)] && [info exists finfo(pth,2)] && \
-                [file exists $finfo(pth,1)] && [file exists $finfo(pth,2)]}]
-            if {$canUseRendered} {
-                if {![info exists w(mergeRenderedText)] || ![winfo exists $w(mergeRenderedText)]} {
-                    merge-rendered-create-window
-                }
-                catch {merge-rendered-refresh}
-                if {[info exists w(mergeRenderedText)] && [winfo exists $w(mergeRenderedText)]} {
-                    if {![catch {
-                        set rsave [hlt:save $w(mergeRenderedText) 1.0 end savingToFile $g(mergefile)]
-                        lassign [hlt:validate_span_structure $rsave] roK rMsg
-                        if {!$roK} {
-                            error $rMsg
-                        }
-                        set text $rsave
-                        set renderedSaved 1
-                    }]} {
-                        set save $text
-                        lassign [hlt:validate_span_structure $save] span_ok span_msg
-                    }
-                }
-            }
-            if {!$renderedSaved && !$span_ok} {
-                lassign [hlt:heal_span_structure $save] healed fixes
-                lassign [hlt:validate_span_structure $healed] healed_ok healed_msg
-                if {!$healed_ok} {
-                    do-error "Cannot write merge file: invalid HLT span structure.\n\n$span_msg\n\nRebuilt stream invalid: $rebuilt_msg\n\nHealing failed: $healed_msg"
-                    return
-                }
-                set text $healed
-                if {[llength $fixes] > 0} {
-                    show-info "merge span heal: [llength $fixes] fix(es) applied"
-                }
-            }
+            do-error "Cannot write merge file: invalid HLT span structure in the raw draft. $span_msg. Correct the raw draft; it has been kept unchanged."
+            return 0
         }
+        lassign [hlt:validate_style_consistency $text] styleOk styleMsg
+        if {!$styleOk} {do-error "Cannot write HLT merge: $styleMsg. Resolve the style conflict explicitly.";return 0}
+        if {[catch {
+            set outcome [hlt:commitMerge $text]
+        } msg]} {
+            do-error "Cannot write HLT merge: $msg"
+            return 0
+        }
+        set g(mergeRawSaved) [$w(mergeText) get 1.0 end-1c]
+        set g(mergeChoiceTouched) 0
+        return 1
     }
-
-    set hndl [open "$g(mergefile)" w]
-    puts -nonewline $hndl $text
-    close $hndl
+    # A failed comparison never authorizes plain output either.
+    if {[info exists g(diffReviewReady)] && !$g(diffReviewReady)} {
+        do-error "No successful comparison; recompute before saving."
+        return 0
+    }
+    set text [$w(mergeText) get 1.0 end-1c]
+    if {[catch {set outcome [plain:commitMerge $text]} msg]} {
+        do-error "Cannot write reviewed plain merge: $msg"
+        return 0
+    }
+    set g(mergeRawSaved) $text
+    set g(mergeChoiceTouched) 0
+    return 1
 }
 
 ###############################################################################
@@ -5127,113 +5759,22 @@ proc merge-write-file {} {
 # Assumes text is initially the bare original (Left) version.
 ###############################################################################
 proc merge-add-marks {} {
-    global g
-    global w
-
-    if {[merge-is-hlt-mode]} {
-        # if a 3-way merge, choose left/right defaults based on ancestor deltas
-        if {$g(ancfileset) && $g(count) > 0} {
-            for {set i 1} {$i <= $g(count)} {incr i} {
-                set s1 [lindex $g(pdiff,$i) 1]
-                set s2 [lindex $g(pdiff,$i) 2]
-                for {set p $s1} {$p <= $s2} {incr p} {
-                    if {[info exists g(diff3l$p)]} {
-                        set g(merge$i) 1
-                        break
-                    }
-                }
+    global g w
+    # Preserve existing ancestor choice defaults; this is not an
+    # automatic conflict resolver. User can change any choice.
+    if {$g(ancfileset) && $g(count)>0} {
+        for {set i 1} {$i<=$g(count)} {incr i} {
+            lassign $g(pdiff,$i) header s1 e1 s2 e2 type
+            for {set p $s1} {$p<=$e1} {incr p} {
+                if {[info exists g(diff3l$p)]} {set g(merge$i) 1;break}
             }
-            for {set i 1} {$i <= $g(count)} {incr i} {
-                set s1 [lindex $g(pdiff,$i) 3]
-                set s2 [lindex $g(pdiff,$i) 4]
-                for {set p $s1} {$p <= $s2} {incr p} {
-                    if {[info exists g(diff3r$p)]} {
-                        set g(merge$i) 2
-                        break
-                    }
-                }
-            }
-        }
-        merge-refresh-hlt-text
-        return
-    }
-
-    # mark all lines first, so selection won't mess up line numbers
-    for {set i 1} {$i <= $g(count)} {incr i} {
-        foreach [list thisdiff s1 e1 s2 e2 type] $g(pdiff,$i) { }
-        #        set delta [expr {$type == "a" ? 1 : 0}]
-        #        $w(mergeText) mark set mark$i $s1.0+${delta}lines
-        if {$type == "a"} {
-            incr s1
-        }
-        $w(mergeText) mark set mark$i $s1.0
-        $w(mergeText) mark gravity mark$i left
-        set initLines [merge-choice-linecount $i 1]
-        set g(mergeLines,$i) $initLines
-        $w(mergeText) mark set marke$i "mark$i+${initLines}lines"
-        $w(mergeText) mark gravity marke$i right
-    }
-
-    # if a 3-way merge, select right window as needed
-    if {$g(ancfileset) && $g(count) > 0} {
-        #
-        # If there was something different between file1
-        # and the ancestor, pick the left window, but...
-        #
-        for {set i 1} {$i <= $g(count)} {incr i} {
-            set s1 [lindex $g(pdiff,$i) 1]
-            set s2 [lindex $g(pdiff,$i) 2]
-            for {set p $s1} {$p <= $s2} {incr p} {
-                if {[info exists g(diff3l$p)]} {
-                    set g(merge$i) 1
-                    break
-                }
-            }
-        }
-
-        #
-        # ... if there was a diff between file2 and the ancestor,
-        # then file2 takes precedence
-        #
-        for {set i 1} {$i <= $g(count)} {incr i} {
-            set s1 [lindex $g(pdiff,$i) 3]
-            set s2 [lindex $g(pdiff,$i) 4]
-            for {set p $s1} {$p <= $s2} {incr p} {
-                if {[info exists g(diff3r$p)]} {
-                    set g(merge$i) 2
-                    break
-                }
+            for {set p $s2} {$p<=$e2} {incr p} {
+                if {[info exists g(diff3r$p)]} {set g(merge$i) 2;break}
             }
         }
     }
-
-    # select merged lines
-    for {set i 1} {$i <= $g(count)} {incr i} {
-        foreach [list thisdiff s1 e1 s2 e2 type] $g(pdiff,$i) { }
-
-        if {$g(merge$i) == 1} {
-            # (If it's an insert it's not visible)
-            if {$type != "a"} {
-                set lines [expr {$e1 - $s1 + 1}]
-                $w(mergeText) tag add [hltdiff_tag difftag] mark$i mark$i+${lines}lines
-            }
-        } else {
-            # Insert right window version
-            merge-select-version $i 1 2
-        }
-        set g(mergeLines,$i) [merge-choice-linecount $i $g(merge$i)]
-    }
-
-    # Tag current
-    if {$g(count) > 0} {
-        set pos $g(pos)
-        if {[info exists g(mergeLines,$pos)]} {
-            set lines $g(mergeLines,$pos)
-        } else {
-            set lines [diff-size $pos $g(merge$pos)]
-        }
-        $w(mergeText) tag add [hltdiff_tag currtag] mark$pos "mark$pos+${lines}lines"
-    }
+    if {[merge-is-hlt-mode]} {return [merge-refresh-hlt-text]}
+    return [plain:refreshMerge]
 }
 
 ###############################################################################
@@ -5244,77 +5785,18 @@ proc merge-add-marks {} {
 ###############################################################################
 proc merge-select-version {pos oldversion newversion} {
     global g
-    global w
-
+    set g(merge$pos) $newversion
     if {[merge-is-hlt-mode]} {
-        set g(merge$pos) $newversion
-        merge-refresh-hlt-text
-        return
-    }
-
-    catch {
-        if {[info exists w(mergeText)] && [winfo exists $w(mergeText)] && [lsearch -exact [$w(mergeText) mark names] marke$pos] >= 0} {
-            set delEnd marke$pos
-        } else {
-            if {[info exists g(mergeLines,$pos)]} {
-                set oldlines $g(mergeLines,$pos)
-            } else {
-                set oldlines [merge-choice-linecount $pos $oldversion]
-            }
-            set delEnd "mark${pos}+${oldlines}lines"
-        }
-        $w(mergeText) configure -state normal
-        $w(mergeText) delete mark$pos $delEnd
-    }
-
-    if {[merge-is-hlt-mode]} {
-        # HLT extraction is done from canonical source streams.
-        foreach {thisdiff s(1) e(1) s(2) e(2) type} $g(pdiff,$pos) { }
-        set joiner " "
+        set accepted [merge-refresh-hlt-text]
     } else {
-        foreach {thisdiff s(1) e(1) s(2) e(2) type} $g(scrdiff,$pos) { }
-        set joiner " "
+        set accepted [plain:refreshMerge]
     }
-
-    # Get the text directly from window
-    switch -- $newversion {
-    1 {
-            set newlines [diff-size $pos 1]
-            set newtext [merge-chunk-text 1 $s(1) $newlines]
-        }
-    2 {
-            set newlines [diff-size $pos 2]
-            set newtext [merge-chunk-text 2 $s(2) $newlines]
-        }
-    12 {
-            set newlines [diff-size $pos 1]
-            set leftlines $newlines
-            set newtext [merge-chunk-text 1 $s(1) $leftlines]
-            set rightlines [diff-size $pos 2]
-            append newtext $joiner [merge-chunk-text 2 $s(2) $rightlines]
-            set newlines [expr {$leftlines + $rightlines}]
-        }
-    21 {
-            set newlines [diff-size $pos 2]
-            set rightlines $newlines
-            set newtext [merge-chunk-text 2 $s(2) $rightlines]
-            set leftlines [diff-size $pos 1]
-            append newtext $joiner [merge-chunk-text 1 $s(1) $leftlines]
-            set newlines [expr {$rightlines + $leftlines}]
-        }
+    if {!$accepted} {
+        set g(merge$pos) $oldversion
+        return 0
     }
-    set newlines [merge-text-linecount $newtext]
-
-    # Insert it
-    $w(mergeText) configure -state normal
-    $w(mergeText) insert mark$pos $newtext diff
-    $w(mergeText) mark set marke$pos "mark$pos+${newlines}lines"
-    $w(mergeText) mark gravity marke$pos right
-    set g(mergeLines,$pos) $newlines
-    if {$pos == $g(pos)} {
-        $w(mergeText) tag add [hltdiff_tag currtag] mark$pos "mark${pos}+${newlines}lines"
-    }
-    merge-rendered-refresh
+    set g(mergeChoiceTouched) 1
+    return 1
 }
 
 ###############################################################################
@@ -5381,7 +5863,11 @@ proc do-merge-choice {newversion} {
     }
 
     if {[info exists w(mergeText)] && [winfo exists $w(mergeText)]} {
-        merge-select-version $g(pos) $oldversion $newversion
+        set accepted [merge-select-version $g(pos) $oldversion $newversion]
+        if {!$accepted} {
+            set g(toggle) $oldversion
+            return
+        }
     }
 
     catch {merge-bring-preview-front}
@@ -5515,7 +6001,8 @@ proc add-lines {pos} {
     # Insert blank lines to match other window
     set line [expr {$s1 + $size($idx)}]
     for {set i 0} {$i < $count} {incr i} {
-        $textWidget insert $line.0 "\n"
+        $textWidget insert $line.0 "\n" hltdiff_padding
+        dict incr g(hltReviewPadding) $textWidget
         $infoWidget insert $line.0 $blank
         $cbWidget insert $line.0 "\n"
     }
@@ -5651,8 +6138,12 @@ proc set-tag {pos newtag {oldtag ""} {setpos 0}} {
     }
 
     catch {
-        set lines [diff-size $pos $g(merge$pos)]
-        $w(mergeText) tag add [hltdiff_tag $newtag] mark$pos "mark${pos}+${lines}lines"
+        if {![merge-is-hlt-mode]} {
+            $w(mergeText) tag add [hltdiff_tag $newtag] mark$pos marke$pos
+        } else {
+            set lines [diff-size $pos $g(merge$pos)]
+            $w(mergeText) tag add [hltdiff_tag $newtag] mark$pos "mark${pos}+${lines}lines"
+        }
     }
 
     # Move the view on both text widgets so that the new region is
@@ -6046,6 +6537,7 @@ proc wipe {} {
     debug-info "wipe ()"
     global g
 
+    set g(diffReviewReady) 0
     set g(pos) 0
     set g(count) 0
     set g(diff) ""
@@ -6154,20 +6646,41 @@ proc do-new-diff {} {
     global g
     global finfo
 
+    if {![merge-confirm-abandon "Open a new comparison"]} {return}
+    set oldFinfo [array get finfo]
+    set oldG [array get g]
     set g(mergefileset) 0
     set g(mergefile) ""
     set finfo(pth,1) ""
     set finfo(pth,2) ""
     set finfo(tmp,1) 0
     set finfo(tmp,2) 0
+    unset -nocomplain finfo(revision,1) finfo(revision,2)
 
     #foreach inf [lsort [array names finfo]] { debug-info "    $inf: \
       $finfo($inf)" }
-    # Pop up the dialog to collect the args
-    newDiffDialog
-
-    # Put them together into a command
-    if {[assemble-args] != 0} return
+    # Pop up the dialog to collect the args. Cancellation does not exit
+    # the application or abandon the current comparison.
+    if {![newDiffDialog] || [assemble-args] != 0} {
+        # Failed revision retrieval can allocate owned temp files.
+        # Retain their registration for cleanup without rebinding the
+        # previously reviewed documents.
+        set allocated {}
+        if {[info exists g(tempfiles)]} {set allocated $g(tempfiles)}
+        # Preserve Tk variable traces on existing array elements.
+        foreach name [array names finfo] {
+            if {![dict exists $oldFinfo $name]} {unset finfo($name)}
+        }
+        array set finfo $oldFinfo
+        foreach name [array names g] {
+            if {![dict exists $oldG $name]} {unset g($name)}
+        }
+        array set g $oldG
+        foreach path $allocated {
+            if {![info exists g(tempfiles)] || $path ni $g(tempfiles)} {lappend g(tempfiles) $path}
+        }
+        return
+    }
 
     #foreach inf [lsort [array names finfo]] {
         #debug-info "    $inf: $finfo($inf)"
@@ -6180,11 +6693,8 @@ proc do-new-diff {} {
     #update idletasks
 
     watch-cursor
-    # do the diff
-    do-diff
-
-    #debug-info "   move first 1 1  from do-new-diff"
-    move first 1 1
+    # do the diff (old draft already explicitly cleared above).
+    if {[do-diff 1]} {move first 1 1}
 
     #debug-info "    ...restore-cursor from do-new-diff"
     restore-cursor
@@ -6303,22 +6813,69 @@ proc lremove { listvar string } {
  }
 
 proc hlt:relativize_path {baseFile path} {
-    if {$baseFile eq ""} {
-        return $path
+    if {$baseFile eq ""} {return $path}
+    if {[catch {set baseDir [file normalize [file dirname $baseFile]]}] ||
+        [catch {set absPath [file normalize $path]}]} {return $path}
+    set prefix "[string trimright $baseDir /]/"
+    if {[string first $prefix $absPath] == 0} {
+        set relative [string range $absPath [string length $prefix] end]
+        if {$relative ne ""} {return $relative}
     }
-    if {[catch {set baseDir [file normalize [file dirname $baseFile]]}]} {
-        return $path
+    return $absPath
+}
+# Original token data and provenance are independent of a thumbnail,
+# displayed filename or decoded note. Keep exact raw data in review.
+proc hlt:rememberOriginal {atom pair sourceFile} {
+    global hlt_atom_original hlt_atom_origin
+    if {[llength $pair]!=2} {error "Unverified HLT original token"}
+    set hlt_atom_original($atom) $pair
+    if {$sourceFile ne ""} {set sourceFile [file normalize $sourceFile]}
+    set hlt_atom_origin($atom) $sourceFile
+}
+proc hlt:atomOrigin {atom} {
+    global hlt_atom_origin
+    if {[info exists hlt_atom_origin($atom)]} {return $hlt_atom_origin($atom)}
+    return ""
+}
+proc hlt:referenceToken {pair sourceFile saveTarget} {
+    if {$saveTarget eq ""} {return $pair}
+    if {$sourceFile ne "" && [file normalize [file dirname $sourceFile]] eq
+        [file normalize [file dirname $saveTarget]]} {
+        # Same-folder output needs no raw reference rewriting.
+        return $pair
     }
-    if {[catch {set absPath [file normalize $path]}]} {
-        return $path
+    lassign $pair key val
+    if {$key in {I M N F}} {
+        set ref $val
+    } elseif {$key in {C V G} && ![catch {llength $val} n] && $n==3} {
+        set ref [lindex $val 2]
+    } elseif {$key eq "EXT" && ![catch {llength $val} n] && $n==2} {
+        set ref [lindex $val 0]
+    } else {return $pair}
+    if {$ref eq ""} {return $pair}
+    if {[file pathtype $ref] ne "absolute"} {
+        if {$sourceFile eq "" || [file pathtype $ref] ne "relative"} {return $pair}
+        set ref [file normalize [file join [file dirname $sourceFile] $ref]]
     }
-    if {[string first $baseDir $absPath] == 0} {
-        set rel [string range $absPath [expr {[string length $baseDir] + 1}] end]
-        if {$rel ne ""} {
-            return $rel
-        }
+    set ref [hlt:relativize_path $saveTarget $ref]
+    if {$key in {C V G}} {
+        set val [lreplace $val 2 2 $ref]
+    } elseif {$key eq "EXT"} {
+        set val [lreplace $val 0 0 $ref]
+    } else {set val $ref}
+    return [list $key $val]
+}
+proc hlt:rebaseStream {stream sourceFile saveTarget} {
+    if {$sourceFile eq "" || $saveTarget eq "" ||
+        [file normalize [file dirname $sourceFile]] eq [file normalize [file dirname $saveTarget]]} {
+        return $stream
     }
-    return $path
+    if {[llength $stream]%2} {error "Unverified HLT stream; cannot rebase references"}
+    set out {}
+    foreach {key value} $stream {
+        lappend out {*}[hlt:referenceToken [list $key $value] $sourceFile $saveTarget]
+    }
+    return $out
 }
 
 proc hlt:get_file_button_payload {btn} {
@@ -6410,13 +6967,524 @@ proc hlt:embedded_token_from_payload {ftype data64 tokenValue} {
     }
 }
 
+# Shared lossless native material-atom export. Refuse an unmapped
+# window/photo rather than silently discarding rich content.
+proc hlt:atomToken {kind atom {saveTarget ""}} {
+    global hlt_opaque_token hlt_atom_original hlt_img_token
+    set origin [hlt:atomOrigin $atom]
+    if {[info exists hlt_atom_original($atom)] && ($saveTarget eq "" || $origin ne "")} {
+        return [hlt:referenceToken $hlt_atom_original($atom) $origin $saveTarget]
+    }
+    if {$kind eq "window" && [info exists hlt_opaque_token($atom)]} {
+        return [hlt:referenceToken $hlt_opaque_token($atom) $origin $saveTarget]
+    }
+    if {$kind eq "image"} {
+        if {[info exists hlt_img_token($atom)]} {
+            return [hlt:referenceToken $hlt_img_token($atom) $origin $saveTarget]
+        }
+        set fpath ""
+        catch {set fpath [$atom cget -file]}
+        if {$fpath ne ""} {
+            return [hlt:referenceToken [list I $fpath] $origin $saveTarget]
+        }
+        if {[catch {$atom data -format png} bytes]} {error "Unverified HLT image token"}
+        return [list EI [binary encode base64 $bytes]]
+    }
+    if {$kind ne "window"} {error "Unrecognized HLT rich atom"}
+    if {![catch {hlt:get_file_button_payload $atom} payload] && $payload ne ""} {
+        lassign $payload ftype fname metadata
+        return [hlt:referenceToken [hlt:file_token_from_payload $ftype $fname $metadata] $origin $saveTarget]
+    }
+    if {[info exists hlt_atom_original($atom)]} {return $hlt_atom_original($atom)}
+    if {![catch {hlt:get_embedded_payload $atom} payload] && $payload ne ""} {
+        lassign $payload ftype data metadata
+        return [hlt:embedded_token_from_payload $ftype [binary encode base64 $data] $metadata]
+    }
+    error "Unverified HLT window token; rendered save refused"
+}
+
+# Same literal style vocabulary as the actual Spectral HLT editor.
+proc hlt:tagOptions {} {
+    return {-background -bgstipple -borderwidth -elide -fgstipple -font -foreground -justify -lmargin1 -lmargin2 -offset -overstrike -relief -rmargin -spacing1 -spacing2 -spacing3 -tabs -underline -wrap}
+}
+proc hlt:parseTagSpec {spec} {
+    if {[catch {set n [llength $spec]}] || !$n || $n%2!=1 ||
+        $n>1+2*[llength [hlt:tagOptions]]} {error "Invalid HLT tag specification"}
+    set tag [lindex $spec 0]
+    if {$tag eq "" || [string first \x00 $tag]>=0 || $tag eq "sel" || [string first hltdiff_ $tag]==0} {
+        error "Invalid or reserved HLT tag name"
+    }
+    set seen {}
+    foreach {option value} [lrange $spec 1 end] {
+        if {$option ni [hlt:tagOptions] || $option in $seen || [string first \x00 $value]>=0} {
+            error "Unsupported or repeated HLT tag option"
+        }
+        lappend seen $option
+    }
+    return $spec
+}
+proc hlt:configureTag {w spec} {
+    $w tag configure {*}[hlt:parseTagSpec $spec]
+}
+proc hlt:tagSpecification {w tag} {
+    set result [list $tag]
+    foreach option [hlt:tagOptions] {
+        set value [$w tag cget $tag $option]
+        if {$value ne ""} {lappend result $option $value}
+    }
+    return $result
+}
+# Conflicting global definitions of the same tag must not silently
+# take the last selected chunk's style on all other ranges.
+proc hlt:validate_style_consistency {save} {
+    if {[catch {hlt:documentMetadata $save} message]} {return [list 0 $message]}
+    return [list 1 ""]
+}
+# Global HLT document settings and style definitions form a separate
+# review channel. Do not inject invented material line coordinates.
+# Retain ordered raw pairs for output, canonical option order for
+# comparison, and first tag appearance order for Tk tag priority.
+proc hlt:documentMetadata {save} {
+    if {[llength $save]%2} {error "odd token count"}
+    set pairs {};set defaults {};set styles {};set order {}
+    foreach {key value} $save {
+        if {$key in {BG DF}} {
+            if {[dict exists $defaults $key] && [dict get $defaults $key] ne $value} {
+                error "Conflicting document setting '$key'"
+            }
+            dict set defaults $key $value
+            lappend pairs $key $value
+        } elseif {$key in {P E}} {
+            set spec [hlt:parseTagSpec $value]
+            set tag [lindex $spec 0]
+            if {![dict exists $styles $tag]} {dict set styles $tag {};lappend order $tag}
+            foreach {option val} [lrange $spec 1 end] {
+                if {[dict exists $styles $tag $option] && [dict get $styles $tag $option] ne $val} {
+                    error "Conflicting style definitions for tag '$tag', option $option"
+                }
+                dict set styles $tag $option $val
+            }
+            lappend pairs $key $value
+        }
+    }
+    set canonicalDefaults {}
+    foreach key {BG DF} {
+        if {[dict exists $defaults $key]} {lappend canonicalDefaults $key [dict get $defaults $key]}
+    }
+    set canonicalStyles {}
+    foreach tag $order {
+        set spec [list $tag]
+        foreach option [hlt:tagOptions] {
+            if {[dict exists $styles $tag $option]} {lappend spec $option [dict get $styles $tag $option]}
+        }
+        lappend canonicalStyles $spec
+    }
+    return [dict create pairs $pairs defaults $defaults styles $styles signature [list $canonicalDefaults $canonicalStyles]]
+}
+proc hlt:captureMetadata {path logical} {
+    if {![hlt:is_file $path]} {
+        return [dict merge [hlt:documentMetadata {}] [dict create kind plain error ""]]
+    }
+    if {[catch {set metadata [hlt:documentMetadata $logical]} message]} {
+        return [dict merge [hlt:documentMetadata {}] [dict create kind hlt error $message]]
+    }
+    return [dict merge $metadata [dict create kind hlt error ""]]
+}
+proc hlt:metadataReviewPlan {inputs} {
+    set state {}
+    dict for {role snap} $inputs {
+        dict set state $role [dict get $snap documentMetadata]
+    }
+    set left [dict get $state left]
+    set right [dict get $state right]
+    set ls [dict get $left signature]
+    set rs [dict get $right signature]
+    set different [expr {$ls ne $rs}]
+    set choice left
+    set conflict 0
+    if {[dict get $left kind] eq "plain" && [dict get $right kind] eq "hlt"} {
+        set choice right
+    } elseif {$different && [dict get $left kind] eq "hlt" && [dict get $right kind] eq "hlt" && [dict exists $state ancestor]} {
+        set base [dict get $state ancestor signature]
+        if {$ls eq $base} {
+            set choice right
+        } elseif {$rs ne $base} {
+            set conflict 1
+        }
+    }
+    dict set state different $different
+    dict set state conflict $conflict
+    dict set state defaultChoice $choice
+    return $state
+}
+proc hlt:metadataChanged {} {
+    global g
+    return [expr {[info exists g(hltDocumentMetadata)] && [dict get $g(hltDocumentMetadata) different]}]
+}
+proc hlt:metadataPending {} {
+    global g
+    return [expr {[info exists g(hltDocumentMetadata)] && [dict get $g(hltDocumentMetadata) conflict] && !$g(hltMetadataExplicit)}]
+}
+proc hlt:metadataStatus {} {
+    global g
+    if {![info exists g(hltDocumentMetadata)]} {
+        set g(hltMetadataStatus) "No captured document metadata."
+        return $g(hltMetadataStatus)
+    }
+    set choice $g(hltMetadataChoice)
+    if {[hlt:metadataPending]} {
+        set status "Unresolved document metadata conflict (provisional $choice). Choose left/right or accept edited raw metadata before Save."
+    } elseif {[hlt:metadataChanged]} {
+        set status "Document metadata differs. Selected: $choice."
+    } else {
+        set status "Document metadata agrees. Selected: $choice."
+    }
+    foreach role {left right ancestor} {
+        if {[dict exists $g(hltDocumentMetadata) $role] && [dict get $g(hltDocumentMetadata) $role error] ne ""} {
+            set status "Unverified $role document metadata; inspect raw evidence and recompute."
+            break
+        }
+    }
+    set g(hltMetadataStatus) $status
+    return $status
+}
+proc hlt:verifyMetadataEvidence {} {
+    global g
+    foreach role {left right ancestor} {
+        if {[dict exists $g(hltDocumentMetadata) $role] && [dict get $g(hltDocumentMetadata) $role error] ne ""} {
+            error "Unverified $role document metadata: [dict get $g(hltDocumentMetadata) $role error]"
+        }
+    }
+}
+proc hlt:metadataRequireResolution {} {
+    if {[hlt:metadataPending]} {
+        error "Resolve the document metadata conflict explicitly: choose left/right or accept the reviewed raw metadata."
+    }
+}
+proc hlt:chosenMetadata {} {
+    global g
+    hlt:verifyMetadataEvidence
+    if {$g(hltMetadataChoice) eq "raw"} {return $g(hltMetadataManual)}
+    return [dict get $g(hltDocumentMetadata) $g(hltMetadataChoice) pairs]
+}
+# Add selected document metadata once. Keep any new used style
+# definitions required by material chunks. Conflicting definitions
+# deliberately remain visible in raw output, and the style guard
+# prohibits saving until explicitly corrected. Skip only redundant
+# definitions, never an unknown/material record.
+proc hlt:attachMetadata {preamble material} {
+    set seen [dict get [hlt:documentMetadata $preamble] styles]
+    set out $preamble
+    foreach {key value} $material {
+        if {$key in {BG DF}} continue
+        if {$key in {P E}} {
+            set spec [hlt:parseTagSpec $value]
+            set tag [lindex $spec 0]
+            set redundant [dict exists $seen $tag]
+            if {!$redundant} {dict set seen $tag {}}
+            foreach {option val} [lrange $spec 1 end] {
+                if {![dict exists $seen $tag $option]} {
+                    dict set seen $tag $option $val
+                    set redundant 0
+                } elseif {[dict get $seen $tag $option] ne $val} {
+                    set redundant 0
+                }
+            }
+            if {$redundant} continue
+        }
+        lappend out $key $value
+    }
+    return $out
+}
+# Whole-left material can retain exact tokens, including empty and
+# zero-width material, without the old line-chunk fallback. Carry
+# only definitions actually referenced by those material spans.
+proc hlt:wholeMaterial {save} {
+    set used {}
+    foreach {key value} $save {
+        if {$key in {S /S}} {dict set used $value 1}
+    }
+    set result {}
+    foreach {key value} $save {
+        if {$key in {BG DF}} continue
+        if {$key in {P E} && ![dict exists $used [lindex [hlt:parseTagSpec $value] 0]]} continue
+        lappend result $key $value
+    }
+    return $result
+}
+# Document-level choices are independent from material diff
+# choices. A cancelled replacement restores the earlier decision.
+proc merge-select-document-metadata {choice} {
+    global g w
+    if {![merge-is-hlt-mode] || $choice ni {left right raw}} {return 0}
+    if {[catch {hlt:verifyReviewInputs;hlt:verifySideDrafts;hlt:verifyMetadataEvidence} msg]} {
+        do-error "Cannot select document metadata: $msg"
+        return 0
+    }
+    if {![merge-rendered-can-replace]} {return 0}
+    if {$choice eq "raw"} {
+        if {[catch {
+            set raw [$w(mergeText) get 1.0 end-1c]
+            lassign [hlt:validate_span_structure $raw] ok msg
+            if {!$ok} {error $msg}
+            set metadata [hlt:documentMetadata $raw]
+        } msg]} {
+            do-error "Cannot accept raw metadata: $msg"
+            return 0
+        }
+        if {[tk_messageBox -type yesno -icon question -default no -title "Accept reviewed raw metadata?" -message "Use the document settings and style definitions in the current raw draft? The raw draft itself will stay unchanged."] ne "yes"} {return 0}
+        if {[catch {
+            hlt:verifyReviewInputs;hlt:verifySideDrafts
+            if {[$w(mergeText) get 1.0 end-1c] ne $raw || ![merge-rendered-can-replace]} {error "Draft changed during metadata confirmation."}
+        } msg]} {do-error $msg;return 0}
+        set g(hltMetadataManual) [dict get $metadata pairs]
+        set g(hltMetadataChoice) raw
+        set g(hltMetadataExplicit) 1
+        set g(mergeChoiceTouched) 1
+        hlt:metadataStatus
+        return 1
+    }
+    set oldChoice $g(hltMetadataChoice)
+    set oldExplicit $g(hltMetadataExplicit)
+    set g(hltMetadataChoice) $choice
+    set g(hltMetadataExplicit) 1
+    set failed [catch {set accepted [merge-refresh-hlt-text]} msg]
+    if {$failed || !$accepted} {
+        set g(hltMetadataChoice) $oldChoice
+        set g(hltMetadataExplicit) $oldExplicit
+        hlt:metadataStatus
+        if {$failed} {do-error "Cannot rebuild document metadata selection: $msg"}
+        return 0
+    }
+    set g(mergeChoiceTouched) 1
+    hlt:metadataStatus
+    return 1
+}
+proc merge-inspect-document-metadata {} {
+    global g
+    if {![info exists g(hltDocumentMetadata)]} {return}
+    set path .mergeMetadata
+    catch {destroy $path}
+    toplevel $path
+    wm title $path "Captured HLT document metadata"
+    text $path.text -width 90 -height 22 -wrap word
+    scrollbar $path.sb -command [list $path.text yview]
+    $path.text configure -yscrollcommand [list $path.sb set]
+    pack $path.sb -side right -fill y
+    pack $path.text -side top -expand 1 -fill both
+    foreach role {left right ancestor} {
+        if {![dict exists $g(hltDocumentMetadata) $role]} continue
+        set evidence [dict get $g(hltDocumentMetadata) $role]
+        $path.text insert end "[string totitle $role] ([dict get $evidence kind])\n"
+        if {[dict get $evidence error] ne ""} {
+            $path.text insert end "Unverified: [dict get $evidence error]\n"
+        } elseif {![llength [dict get $evidence pairs]]} {
+            $path.text insert end "(no document settings or tag definitions)\n"
+        } else {
+            foreach {key value} [dict get $evidence pairs] {
+                $path.text insert end "[list $key $value]\n"
+            }
+        }
+        $path.text insert end "\n"
+    }
+    $path.text configure -state disabled
+    button $path.close -text Close -command [list destroy $path]
+    pack $path.close -side bottom
+}
+
+
+# Fresh native restore starts from the tool's own configured defaults,
+# not the previous document's BG/DF or style definitions. The
+# comparison's hltdiff_* alignment/navigation and native attachment
+# tags remain internal and are not deleted as document styles.
+proc hlt:resetRenderedStyles {widget} {
+    global g opts
+    if {![info exists g(hltRenderDefaults,$widget)]} {
+        set g(hltRenderDefaults,$widget) [dict create -background [$widget cget -background] -font [$widget cget -font]]
+    }
+    set defaults $g(hltRenderDefaults,$widget)
+    # Preferences are local widget option data. Only read these two
+    # literal options; never evaluate the configuration string.
+    if {[info exists opts(textopt)] && ![catch {llength $opts(textopt)} n] && $n%2==0} {
+        foreach {option val} $opts(textopt) {
+            if {$option in {-background -font}} {dict set defaults $option $val}
+        }
+    }
+    foreach tag [$widget tag names] {
+        if {$tag eq "sel" || [hltdiff_is_internal_tag $tag]} continue
+        $widget tag delete $tag
+    }
+    $widget configure -background [dict get $defaults -background] -font [dict get $defaults -font]
+}
+proc hlt:materialTokens {stream} {
+    if {[llength $stream]%2} {error "Odd rendered material token count."}
+    set out {}
+    foreach {key value} $stream {
+        if {$key ni {BG DF P E}} {lappend out $key $value}
+    }
+    return $out
+}
+# hlt:save is a slice/material serializer. Whole guarded rendered
+# evidence independently records every native user tag definition in
+# native priority order, including tags without active text ranges.
+# Internal visual padding/navigation/image tags never become styles.
+proc hlt:renderedSerialization {widget path} {
+    set saved [hlt:save $widget 1.0 end savingToFile $path]
+    set metadata [list BG [$widget cget -background] DF [$widget cget -font]]
+    set seen {}
+    foreach tag [$widget tag names] {
+        if {$tag eq "sel" || [hltdiff_is_internal_tag $tag]} continue
+        if {[dict exists $seen $tag]} {error "Duplicate native style tag identity."}
+        dict set seen $tag 1
+        lappend metadata P [hlt:tagSpecification $widget $tag]
+    }
+    set material [hlt:materialTokens $saved]
+    foreach {key val} $material {
+        if {$key in {S /S} && ![dict exists $seen $val]} {
+            error "Native material span has no captured style definition: '$val'"
+        }
+    }
+    set candidate [concat $metadata $material]
+    hlt:documentMetadata $candidate
+    return $candidate
+}
+proc hlt:nativeStyleSpec {tag options} {
+    set spec [list $tag]
+    foreach option [hlt:tagOptions] {
+        if {[dict exists $options $option]} {lappend spec $option [dict get $options $option]}
+    }
+    return $spec
+}
+# Three authorities: original reviewed raw document, its complete
+# native rendered evidence, and edited native evidence. Native
+# defaults/normalization never overwrite unchanged original metadata.
+# Only actual observed changes may update the corresponding raw
+# settings. No repeated native priority change is guessed: the raw
+# metadata inspector is the explicit fallback for priority edits.
+proc hlt:reconcileRenderedMetadata {original before after} {
+    set rawMeta [hlt:documentMetadata $original]
+    set oldMeta [hlt:documentMetadata $before]
+    set newMeta [hlt:documentMetadata $after]
+    set material [hlt:materialTokens $after]
+    if {[dict get $oldMeta signature] eq [dict get $newMeta signature]} {
+        return [concat [dict get $rawMeta pairs] $material]
+    }
+    set rawStyles [dict get $rawMeta styles]
+    set oldStyles [dict get $oldMeta styles]
+    set newStyles [dict get $newMeta styles]
+    set oldCommon {};set newCommon {};set sawNew 0
+    foreach tag [dict keys $oldStyles] {
+        if {[dict exists $newStyles $tag]} {lappend oldCommon $tag}
+    }
+    foreach tag [dict keys $newStyles] {
+        if {[dict exists $oldStyles $tag]} {
+            lappend newCommon $tag
+            if {$sawNew} {error "Native tag priority changed; edit the ordered raw metadata explicitly."}
+        } else {set sawNew 1}
+    }
+    if {$oldCommon ne $newCommon} {error "Native tag priority changed; edit the ordered raw metadata explicitly."}
+
+    # Dict values are exact native options observed before/after;
+    # normalize option order only for comparison, never raw rebuild
+    # of unchanged definitions. A deleted native tag is an observed
+    # deletion (not merely absence of spans because all tags captured).
+    set changedTags {}
+    foreach tag [lsort -unique [concat [dict keys $oldStyles] [dict keys $newStyles]]] {
+        set oldExists [dict exists $oldStyles $tag]
+        set newExists [dict exists $newStyles $tag]
+        if {$oldExists && !$newExists} {dict set changedTags $tag {};continue}
+        if {!$newExists} continue
+        set oldOptions {}
+        if {$oldExists} {set oldOptions [dict get $oldStyles $tag]}
+        set newOptions [dict get $newStyles $tag]
+        if {$oldExists && [hlt:nativeStyleSpec $tag $oldOptions] eq [hlt:nativeStyleSpec $tag $newOptions]} continue
+        # Preserve untouched literal raw options. Only observed native
+        # per-option differences update/remove that option.
+        set options {}
+        if {[dict exists $rawStyles $tag]} {set options [dict get $rawStyles $tag]}
+        foreach option [hlt:tagOptions] {
+            set oldHas [dict exists $oldOptions $option]
+            set newHas [dict exists $newOptions $option]
+            if {$oldHas && !$newHas} {
+                dict unset options $option
+            } elseif {$newHas && (!$oldHas || [dict get $oldOptions $option] ne [dict get $newOptions $option])} {
+                dict set options $option [dict get $newOptions $option]
+            }
+        }
+        dict set changedTags $tag [list P [hlt:nativeStyleSpec $tag $options]]
+    }
+
+    set oldDefaults [dict get $oldMeta defaults]
+    set newDefaults [dict get $newMeta defaults]
+    set changedDefaults {}
+    foreach key {BG DF} {
+        set oldHas [dict exists $oldDefaults $key];set newHas [dict exists $newDefaults $key]
+        if {$oldHas== $newHas && (!$oldHas || [dict get $oldDefaults $key] eq [dict get $newDefaults $key])} continue
+        if {$newHas} {
+            dict set changedDefaults $key [list $key [dict get $newDefaults $key]]
+        } else {
+            error "Native document setting '$key' disappeared; resolve in raw metadata."
+        }
+    }
+    set preamble {};set consumedTags {};set consumedDefaults {}
+    foreach {key val} [dict get $rawMeta pairs] {
+        if {$key in {BG DF} && [dict exists $changedDefaults $key]} {
+            if {![dict exists $consumedDefaults $key]} {
+                lappend preamble {*}[dict get $changedDefaults $key]
+                dict set consumedDefaults $key 1
+            }
+        } elseif {$key in {P E} && [dict exists $changedTags [lindex $val 0]]} {
+            set tag [lindex $val 0]
+            if {![dict exists $consumedTags $tag]} {
+                lappend preamble {*}[dict get $changedTags $tag]
+                dict set consumedTags $tag 1
+            }
+        } else {
+            lappend preamble $key $val
+        }
+    }
+    foreach key {BG DF} {
+        if {[dict exists $changedDefaults $key] && ![dict exists $consumedDefaults $key]} {
+            lappend preamble {*}[dict get $changedDefaults $key]
+        }
+    }
+    # New explicit native definitions are appended in actual native
+    # order. If an implicit existing tag now has a definition, its
+    # position may be earlier than another raw-defined tag: refuse
+    # rather than silently change global rendering priority.
+    foreach tag [dict keys $newStyles] {
+        if {[dict exists $changedTags $tag] && ![dict exists $consumedTags $tag]} {
+            lappend preamble {*}[dict get $changedTags $tag]
+        }
+    }
+    set actualOrder {}
+    set expectedOrder {}
+    set resultMeta [hlt:documentMetadata $preamble]
+    foreach tag [dict keys [dict get $resultMeta styles]] {
+        if {[dict exists $newStyles $tag]} {lappend actualOrder $tag}
+    }
+    foreach tag [dict keys $newStyles] {
+        if {[dict exists [dict get $resultMeta styles] $tag]} {lappend expectedOrder $tag}
+    }
+    if {$actualOrder ne $expectedOrder} {
+        error "New rendered style definition would change raw tag priority; edit ordered raw metadata explicitly."
+    }
+    set candidate [concat $preamble $material]
+    hlt:documentMetadata $candidate
+    lassign [hlt:validate_span_structure $candidate] ok msg
+    if {!$ok} {error $msg}
+    return $candidate
+}
+
 proc hlt:save {w args} {
+    global hlt_unverified_render
+    if {[info exists hlt_unverified_render($w)]} {error "Unverified rendered HLT; keep original/raw evidence."}
     set start 1.0
     set end end
     set savingToFile 0
     set saveTarget ""
 
-    if {[llength $args] >= 2} {
+    if {[llength $args] >= 2 && [lindex $args 0] ne "savingToFile"} {
         set start [lindex $args 0]
         set end [lindex $args 1]
     }
@@ -6431,10 +7499,13 @@ proc hlt:save {w args} {
     }
 
     set tags {}
+    set active {}
     set save {}
+    set full [expr {[$w index $start] eq [$w index 1.0] && [$w index $end] eq [$w index end]}]
+    if {[$w index $end] eq [$w index end]} {set end [$w index end-1c]}
     set dump [$w dump -all $start $end]
 
-    if {[$w index $start] == [$w index 1.0] && [$w index $end] == [$w index end]} {
+    if {$full} {
         lappend save BG [$w cget -background]
         lappend save DF [$w cget -font]
     }
@@ -6445,209 +7516,97 @@ proc hlt:save {w args} {
                 if {[hltdiff_is_internal_tag $value] || $value eq "sel"} {
                     continue
                 }
-                if {[lsearch $tags $value] == -1} {
+                if {[lsearch -exact $tags $value]<0} {
                     lappend tags $value
-                    set cfg " $value"
-                    foreach k {-background -bgstipple -borderwidth -elide -fgstipple \
-                      -font -foreground -justify -lmargin1 -lmargin2 -offset -overstrike \
-                      -relief -rmargin -spacing1 -spacing2 -spacing3 -tabs -underline \
-                      -wrap} {
-                        set v [$w tag cget $value $k]
-                        if {$v != ""} {
-                            append cfg " $k \{$v\}"
-                        }
-                    }
-                    lappend save P $cfg
+                    lappend save P [hlt:tagSpecification $w $value]
                 }
+                set pos [lsearch -exact $active $value]
+                if {$pos<0} {error "Unverified tag end in rendered HLT slice"}
+                set active [lreplace $active $pos $pos]
                 lappend save /S $value
             }
         tagon {
-                if {[hltdiff_is_internal_tag $value] || $value eq "sel"} {
-                    continue
+                if {[hltdiff_is_internal_tag $value] || $value eq "sel"} {continue}
+                if {[lsearch -exact $tags $value]<0} {
+                    lappend tags $value
+                    lappend save P [hlt:tagSpecification $w $value]
                 }
+                if {$value in $active} {error "Repeated active rendered HLT tag"}
+                lappend active $value
                 lappend save S $value
             }
         text {
                 lappend save T $value
             }
-        image {
-                global hlt_img_token
-                if {[info exists hlt_img_token($value)]} {
-                    set pair $hlt_img_token($value)
-                    set key [lindex $pair 0]
-                    set val [lindex $pair 1]
-                    if {$key eq "I" && $savingToFile} {
-                        set val [hlt:relativize_path $saveTarget $val]
-                    }
-                    lappend save $key $val
-                } else {
-                    set fpath ""
-                    catch {set fpath [$value cget -file]}
-                    if {$fpath ne ""} {
-                        if {$savingToFile} {
-                            set fpath [hlt:relativize_path $saveTarget $fpath]
-                        }
-                        lappend save I $fpath
-                    } else {
-                        set data64 [binary encode base64 [$value data -format png]]
-                        lappend save EI $data64
-                    }
-                }
-            }
-        window {
-                if {[catch {set payload [hlt:get_file_button_payload $value]}] || $payload eq ""} {
-                    set payload [hlt:get_embedded_payload $value]
-                    if {$payload eq ""} {
-                        continue
-                    }
-                    set ftype [lindex $payload 0]
-                    set data64 [binary encode base64 [lindex $payload 1]]
-                    set tokenValue [lindex $payload 2]
-                    set pair [hlt:embedded_token_from_payload $ftype $data64 $tokenValue]
-                    lappend save [lindex $pair 0] [lindex $pair 1]
-                    continue
-                }
-
-                set ftype [lindex $payload 0]
-                set fname [lindex $payload 1]
-                set tokenValue [lindex $payload 2]
-                if {$savingToFile} {
-                    set fname [hlt:relativize_path $saveTarget $fname]
-                }
-                set pair [hlt:file_token_from_payload $ftype $fname $tokenValue]
-                lappend save [lindex $pair 0] [lindex $pair 1]
+        image - window {
+                set target [expr {$savingToFile ? $saveTarget : ""}]
+                lappend save {*}[hlt:atomToken $key $value $target]
             }
         default {
                 # ignore other dump item types
             }
         }
     }
+    foreach tag [lreverse $active] {lappend save /S $tag}
     return $save
 }
 
-proc hlt:validate_span_structure {save} {
-    if {[catch {set save_len [llength $save]} perr]} {
-        return [list 0 "parse error: $perr"]
-    }
-    if {$save_len % 2 != 0} {
-        return [list 0 "odd token count"]
-    }
-    set stack {}
-    set pos 0
+# Tk Text tag ranges may cross; they are not an HTML nesting stack.
+# Whole canonical output closes all tags, while a legacy editor
+# stream may intentionally retain a tag through end of source.
+proc hlt:validate_span_structure {save {allowOpen 0}} {
+    if {[catch {set n [llength $save]} err]} {return [list 0 "parse error: $err"]}
+    if {$n%2} {return [list 0 "odd token count"]}
+    set active {};set pos 0
     foreach {key value} $save {
         incr pos
         switch -- $key {
-        S {
-                lappend stack $value
-            }
-        /S {
-                if {[llength $stack] == 0} {
-                    return [list 0 "unmatched /S for tag '$value' at pair $pos"]
+            S {
+                if {$value eq "" || $value in $active || $value eq "sel" || [string first hltdiff_ $value]==0} {
+                    return [list 0 "duplicate/empty/reserved tag start at pair $pos"]
                 }
-                set top [lindex $stack end]
-                if {$top ne $value} {
-                    return [list 0 "mismatched /S for tag '$value' at pair $pos (expected '$top')"]
-                }
-                set stack [lrange $stack 0 end-1]
+                lappend active $value
             }
-        default {
-                # ignore non-span tokens
+            /S {
+                set idx [lsearch -exact $active $value]
+                if {$idx<0} {return [list 0 "unmatched /S for tag '$value' at pair $pos"]}
+                set active [lreplace $active $idx $idx]
             }
         }
     }
-    if {[llength $stack] > 0} {
-        return [list 0 "unclosed span tags: [join $stack {, }]"]
-    }
+    if {!$allowOpen && [llength $active]} {return [list 0 "unclosed span tags: [join $active {, }]"]}
     return [list 1 ""]
 }
 proc hlt:heal_span_structure {save} {
-    # Best-effort healing:
-    # 1) trim dangling odd token if present
-    # 2) for unmatched /S, insert matching S immediately before
-    # 3) for crossing closes, auto-close intermediate tags
-    # 4) close remaining open tags at end
-    set healed {}
-    set stack {}
-    set fixes {}
-
-    if {[catch {set save_len [llength $save]} perr]} {
-        lappend fixes "unable to parse list for healing: $perr"
-        return [list $save $fixes]
+    # Only unambiguous end-of-document closure is allowed. Never
+    # trim an odd token, fabricate an opener, or truncate a valid
+    # crossing range merely to fit a nesting stack.
+    lassign [hlt:validate_span_structure $save 1] ok msg
+    if {!$ok} {return [list $save [list "not healed: $msg"]]}
+    set active {};set fixes {}
+    foreach {key val} $save {
+        if {$key eq "S"} {lappend active $val}
+        if {$key eq "/S"} {
+            set i [lsearch -exact $active $val]
+            set active [lreplace $active $i $i]
+        }
     }
-
-    if {$save_len % 2 != 0} {
-        set save [lrange $save 0 end-1]
-        lappend fixes "trimmed dangling token"
+    set healed $save
+    foreach tag [lreverse $active] {
+        lappend healed /S $tag
+        lappend fixes "closed '$tag' at document end"
     }
-
-    set pair 0
-    foreach {key value} $save {
-        incr pair
-        if {$key eq "S"} {
-            lappend stack $value
-            lappend healed $key $value
-            continue
-        }
-        if {$key ne "/S"} {
-            lappend healed $key $value
-            continue
-        }
-
-        if {[llength $stack] == 0} {
-            lappend healed S $value
-            lappend healed /S $value
-            lappend fixes "inserted missing S '$value' before /S at pair $pair"
-            continue
-        }
-
-        set top [lindex $stack end]
-        if {$top eq $value} {
-            set stack [lrange $stack 0 end-1]
-            lappend healed /S $value
-            continue
-        }
-
-        # crossing close: close intervening tags first if matching opener exists.
-        set idx [lsearch -exact $stack $value]
-        if {$idx >= 0} {
-            while {[llength $stack] > ($idx + 1)} {
-                set t [lindex $stack end]
-                set stack [lrange $stack 0 end-1]
-                lappend healed /S $t
-                lappend fixes "auto-closed '$t' before closing '$value' at pair $pair"
-            }
-            # now top matches value
-            set stack [lrange $stack 0 end-1]
-            lappend healed /S $value
-            continue
-        }
-
-        # no opener for this closer anywhere in stack
-        lappend healed S $value
-        lappend healed /S $value
-        lappend fixes "inserted missing S '$value' before /S at pair $pair"
-    }
-
-    # close any still-open spans at end
-    for {set i [expr {[llength $stack] - 1}]} {$i >= 0} {incr i -1} {
-        set t [lindex $stack $i]
-        lappend healed /S $t
-        lappend fixes "appended missing /S '$t' at end"
-    }
-
     return [list $healed $fixes]
 }
 
 proc hlt:restore {w save args} \
 {   
-    global all_tags
-    if {[llength $save] % 2 != 0} {
-        error "corrupt hlt stream (odd token count)"
-    }
-    lassign [hlt:validate_span_structure $save] span_ok span_msg
-    if {!$span_ok} {
-        error "corrupt hlt stream (span structure): $span_msg"
-    }
+    global all_tags hlt_unverified_render
+    set hlt_unverified_render($w) 1
+    lassign [hlt:validate_span_structure $save 1] span_ok span_msg
+    if {!$span_ok} {error "corrupt hlt stream (span structure): $span_msg"}
+    # Literal style preflight before clearing or populating widget.
+    foreach {key value} $save {if {$key in {P E}} {hlt:parseTagSpec $value}}
 
     set loadingFromFile 0
     set sourceFile ""
@@ -6666,11 +7625,6 @@ proc hlt:restore {w save args} \
     }
 
     if {[catch {
-        set slave [::safe::interpCreate]
-        interp alias $slave .t {} .t
-        interp alias $slave $w {} $w
-        $slave eval [list set w $w]
-
         set initial_pos [$w index insert]
         set in_tag {}
         set full_text ""
@@ -6690,23 +7644,17 @@ proc hlt:restore {w save args} \
 
             foreach {key value} $save {
                 switch -- $key {
-                    E -
-                    P {
-                        if {$pass == 1} {
-                            regsub -all {[;\"\\\[\]]} $value {} safe_value
-                            set cmd "\$w tag configure "
-                            append cmd $safe_value
-                            catch {$slave eval $cmd}
-                        }
+                    E - P {
+                        if {$pass == 1} {hlt:configureTag $w $value}
                     }
                     DF {
                         if {$pass == 1} {
-                            catch {$w configure -font $value}
+                            $w configure -font $value
                         }
                     }
                     BG {
                         if {$pass == 2} {
-                            catch {$w configure -background $value}
+                            $w configure -background $value
                         }
                     }
                     T {
@@ -6718,12 +7666,12 @@ proc hlt:restore {w save args} \
                     }
                     S {
                         if {$pass == 2} {
-                            if {[lsearch $all_tags $value] == -1} {
+                            if {[lsearch -exact $all_tags $value] == -1} {
                                 lappend all_tags $value
                             }
                             set tag($value) $this_pos
                             set pic_offset_at_spanstart($value) $pic_offset
-                            if {[lsearch $in_tag $value] == -1} {
+                            if {[lsearch -exact $in_tag $value] == -1} {
                                 lappend in_tag $value
                             }
                         }
@@ -6741,136 +7689,51 @@ proc hlt:restore {w save args} \
                     I {
                         if {$pass == 2} {
                             set fname $value
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
+                            if {$loadingFromFile} {set fname [hlt:resolve_path $sourceFile $fname]}
+                            set pair [list I $value]
+                            if {![hlt:insert_image_file $w [$w index "$this_pos + $pic_offset char"] $fname $pair $sourceFile]} {
+                                hlt:insert_opaque_button $w [$w index "$this_pos + $pic_offset char"] $pair $sourceFile "Missing or unreadable image"
                             }
-                            if {[file exists $fname]} {
-                                if {[hlt:insert_image_file $w [$w index "$this_pos + $pic_offset char"] $fname]} {
-                                    incr pic_offset
+                            incr pic_offset 1
+                        }
+                    }
+                    EI - EN - EC - EV - EG - EM - EF {
+                        if {$pass == 2} {
+                            set at [$w index "$this_pos + $pic_offset char"]
+                            if {$key eq "EI"} {
+                                hlt:insert_image_record $w $at $value $sourceFile
+                            } else {
+                                hlt:insert_embedded_record $w $at $key $value $sourceFile
+                            }
+                            incr pic_offset 1
+                        }
+                    }
+                    N - F - M - C - V - G {
+                        if {$pass == 2} {
+                            set pair [list $key $value]
+                            set metadata ""
+                            if {$key in {C V G}} {
+                                if {[catch {llength $value} n] || $n!=3} {
+                                    hlt:insert_opaque_button $w [$w index "$this_pos + $pic_offset char"] $pair $sourceFile "Invalid reference metadata"
+                                    incr pic_offset 1
+                                    continue
                                 }
-                            }
+                                set fname [lindex $value 2]
+                                set metadata $value
+                            } else {set fname $value}
+                            if {$loadingFromFile} {set fname [hlt:resolve_path $sourceFile $fname]}
+                            hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] $key $fname $metadata $pair $sourceFile
+                            incr pic_offset 1
                         }
-                    }
-                    EI {
-                        if {$pass == 2} {
-                            if {[hlt:insert_image_base64 $w [$w index "$this_pos + $pic_offset char"] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    N {
-                        if {$pass == 2} {
-                            set fname $value
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] N $fname]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    C {
-                        if {$pass == 2} {
-                            set fname [lindex $value 2]
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] C $fname $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    V {
-                        if {$pass == 2} {
-                            set fname [lindex $value 2]
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] V $fname $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    G {
-                        if {$pass == 2} {
-                            set fname [lindex $value 2]
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] G $fname $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    F {
-                        if {$pass == 2} {
-                            set fname $value
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] F $fname]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    M {
-                        if {$pass == 2} {
-                            set fname $value
-                            if {$loadingFromFile} {
-                                set fname [hlt:resolve_path $sourceFile $fname]
-                            }
-                            if {[hlt:insert_file_button $w [$w index "$this_pos + $pic_offset char"] M $fname]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EN {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] N [binary decode base64 $value]]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EC {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] C [binary decode base64 [lindex $value 2]] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EV {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] V [binary decode base64 [lindex $value 2]] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EG {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] G [binary decode base64 [lindex $value 2]] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EM {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] M [binary decode base64 [lindex $value 2]] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EF {
-                        if {$pass == 2} {
-                            if {[hlt:insert_embedded_button $w [$w index "$this_pos + $pic_offset char"] [lindex $value 0] [binary decode base64 [lindex $value 2]] $value]} {
-                                incr pic_offset
-                            }
-                        }
-                    }
-                    EXT {
-                        # metadata only
                     }
                     default {
-                        # ignore unknown record types for forward compatibility
+                        # EXT and future/opaque tokens are inert
+                        # review atoms. Their exact data survives
+                        # rendered-to-raw save and segment export.
+                        if {$pass == 2} {
+                            hlt:insert_opaque_button $w [$w index "$this_pos + $pic_offset char"] [list $key $value] $sourceFile "Opaque HLT record"
+                            incr pic_offset 1
+                        }
                     }
                 }
             }
@@ -6886,11 +7749,10 @@ proc hlt:restore {w save args} \
             }
         }
 
-        ::safe::interpDelete $slave
     } msg]} {
-        catch {::safe::interpDelete $slave}
-        error "$msg : malicious/corrupt content detected"
+        error "$msg : incomplete/corrupt rendered content"
     }
+    unset -nocomplain hlt_unverified_render($w)
 }
 
 set hlt_widget_seq 0
@@ -6899,6 +7761,11 @@ array set hlt_embedded_payload {}
 array set hlt_embedded_token {}
 array set hlt_img_keep {}
 array set hlt_img_token {}
+array set hlt_opaque_token {}
+array set hlt_atom_original {}
+array set hlt_atom_origin {}
+array set hlt_img_popup {}
+array set hlt_projection_collisions {}
 
 proc hltdiff_tag {tag} {
     array set map {
@@ -6921,15 +7788,64 @@ proc hltdiff_tag {tag} {
 }
 
 proc hltdiff_is_internal_tag {tag} {
-    return [expr {[string first "hltdiff_" $tag] == 0}]
+    global hlt_img_popup
+    return [expr {[string first "hltdiff_" $tag] == 0 || [info exists hlt_img_popup($tag)]}]
 }
 
 proc hlt:is_file {fname} {
-    return [regexp -nocase {\.hlt$} $fname]
+    if {[regexp -nocase {\.hlt$} $fname]} {return 1}
+    set origin [hlt:revisionContext $fname]
+    return [expr {$origin ne "" && [regexp -nocase {\.hlt$} [dict get $origin locator]]}]
+}
+# Historical provenance belongs only to the successful bound
+# physical input, never inferred from a title or temp directory.
+# ClearCase predecessor paths can be revision numbers rather than
+# .hlt captures, so their original locator defines the type.
+proc hlt:revisionContext {path} {
+    global finfo
+    set found {}
+    foreach i {1 2} {
+        if {![info exists finfo(revision,$i)] || ![info exists finfo(pth,$i)] ||
+            ![info exists finfo(tmp,$i)] || !$finfo(tmp,$i)} continue
+        set origin $finfo(revision,$i)
+        if {[catch {
+            set physical [file normalize $path]
+            set bound [file normalize $finfo(pth,$i)]
+        }]} continue
+        if {$physical eq $bound && $physical eq [dict get $origin physical]} {
+            if {$found ne "" && $found ne $origin} {error "Ambiguous historical provenance for a shared physical input."}
+            set found $origin
+        }
+    }
+    return $found
+}
+# HLT file-based tokens refer to data outside the versioned blob.
+# Historical reference content is not proved by a current worktree
+# file nor by a similarly named file beside a temporary capture.
+proc hlt:historicalPathTokens {stream} {
+    if {[catch {llength $stream} count] || $count%2} {return {malformed}}
+    set keys {}
+    foreach {key value} $stream {
+        if {$key in {I M N F C V G EXT}} {lappend keys $key}
+    }
+    return [lsort -unique $keys]
+}
+proc hlt:historicalReviewBlocked {} {
+    global g
+    if {![info exists g(hltReviewInputs)]} {return 0}
+    dict for {role snap} $g(hltReviewInputs) {
+        if {[dict exists $snap historicalPathTokens] && [llength [dict get $snap historicalPathTokens]]} {return 1}
+        if {[dict exists $snap revisionContext]} {
+            set captured [dict get $snap revisionContext]
+            set live [hlt:revisionContext [dict get $snap path]]
+            if {$captured ne $live && ($captured ne "" || $live ne "")} {return 1}
+        }
+    }
+    return 0
 }
 
 proc hlt:read_utf8_file {fname} {
-    set fp [open $fname r]
+    set fp [open [file normalize $fname] r]
     fconfigure $fp -encoding utf-8
     set cont [read $fp]
     close $fp
@@ -6937,7 +7853,7 @@ proc hlt:read_utf8_file {fname} {
 }
 
 proc hlt:write_utf8_file {fname data} {
-    set fp [open $fname w]
+    set fp [open [file normalize $fname] w]
     fconfigure $fp -encoding utf-8
     puts -nonewline $fp $data
     close $fp
@@ -7036,61 +7952,146 @@ proc hlt:show_image_popup {img title} {
     wm geometry $win "${ww}x${wh}"
 }
 
-proc hlt:insert_thumbnail_image {w pos img title token} {
-    global hlt_widget_seq
-    global hlt_img_keep
-    global hlt_img_token
-
-    set target [hlt:image_target_height $w]
-    set thumb [hlt:image_thumbnail $img $target]
-    lappend hlt_img_keep($w) $img $thumb
-    set hlt_img_token($thumb) $token
-
-    set idx [$w index $pos]
-    set tag "hlt_image_[incr hlt_widget_seq]"
-    $w image create $idx -image $thumb
-    $w tag add $tag $idx "$idx + 1c"
-    $w tag bind $tag <Double-Button-1> [list hlt:show_image_popup $img $title]
-    return 1
-}
-
-proc hlt:insert_file_button {w pos ftype fname {tokenValue ""}} {
-    global hlt_widget_seq
-    global hlt_file_payload
-    set btn "${w}.hltbtn[incr hlt_widget_seq]"
-    set hlt_file_payload($btn) [list $ftype $fname $tokenValue]
-    button $btn -text $ftype -relief flat -padx 0 -pady 0 -font {Consolas 10} \
-        -background #ccd3f7 -activebackground #a78737 \
-        -command [list hlt:show_file_popup $ftype $fname]
-    $w window create $pos -window $btn
-    return 1
-}
-
-proc hlt:insert_embedded_button {w pos ftype data {tokenValue ""}} {
-    global hlt_widget_seq
-    global hlt_embedded_payload
-    global hlt_embedded_token
-    set btn "${w}.hltbtn[incr hlt_widget_seq]"
-    set hlt_embedded_payload($btn) $data
-    set hlt_embedded_token($btn) $tokenValue
-    button $btn -text $ftype -relief flat -padx 0 -pady 0 -font {Consolas 10} \
-        -background #ccd3f7 -activebackground #a78737 \
-        -command [list hlt:show_embedded_popup $btn $ftype]
-    $w window create $pos -window $btn
-    return 1
-}
-
-proc hlt:insert_image_file {w pos fname} {
-    if {![file exists $fname]} {
-        return 0
+proc hlt:show_image_at {widget x y} {
+    global hlt_img_popup
+    set index [$widget index "@$x,$y"]
+    foreach tag [lreverse [$widget tag names $index]] {
+        if {[info exists hlt_img_popup($tag)]} {
+            hlt:show_image_popup {*}$hlt_img_popup($tag)
+            return
+        }
     }
-    set img [image create photo -file $fname]
-    return [hlt:insert_thumbnail_image $w $pos $img [file tail $fname] [list I $fname]]
+}
+proc hlt:insert_thumbnail_image {w pos img title token {original {}} {sourceFile ""}} {
+    global hlt_widget_seq hlt_img_keep hlt_img_token hlt_img_popup
+    set thumb ""
+    try {
+        set target [hlt:image_target_height $w]
+        set thumb [hlt:image_thumbnail $img $target]
+        set idx [$w index $pos]
+        set tag "hlt_image_[incr hlt_widget_seq]"
+        set native [$w image create $idx -image $thumb]
+        $w tag add $tag $idx "$idx + 1c"
+        $w tag bind $tag <Double-Button-1> {hlt:show_image_at %W %x %y; break}
+        lappend hlt_img_keep($w) $img $thumb
+        set hlt_img_token($native) $token
+        set hlt_img_popup($tag) [list $img $title]
+        if {$original ne ""} {hlt:rememberOriginal $native $original $sourceFile}
+    } on error {message options} {
+        if {$thumb ne ""} {catch {image delete $thumb}}
+        catch {image delete $img}
+        return -options $options $message
+    }
+    return 1
 }
 
+proc hlt:insert_file_button {w pos ftype fname {tokenValue ""} {original {}} {sourceFile ""}} {
+    global hlt_widget_seq hlt_file_payload
+    set btn "${w}.hltbtn[incr hlt_widget_seq]"
+    button $btn -text $ftype -relief flat -padx 0 -pady 0 -font {Consolas 10} -background #ccd3f7 -activebackground #a78737 -command [list hlt:show_file_popup $ftype $fname]
+    try {
+        $w window create $pos -window $btn
+        set hlt_file_payload($btn) [list $ftype $fname $tokenValue]
+        if {$original ne ""} {hlt:rememberOriginal $btn $original $sourceFile}
+    } on error {message options} {
+        catch {destroy $btn}
+        unset -nocomplain hlt_file_payload($btn)
+        return -options $options $message
+    }
+    return 1
+}
+proc hlt:insert_embedded_button {w pos ftype data {tokenValue ""} {original {}} {sourceFile ""}} {
+    global hlt_widget_seq hlt_embedded_payload hlt_embedded_token
+    set btn "${w}.hltbtn[incr hlt_widget_seq]"
+    button $btn -text $ftype -relief flat -padx 0 -pady 0 -font {Consolas 10} -background #ccd3f7 -activebackground #a78737 -command [list hlt:show_embedded_popup $btn $ftype]
+    try {
+        $w window create $pos -window $btn
+        set hlt_embedded_payload($btn) $data
+        set hlt_embedded_token($btn) $tokenValue
+        if {$original ne ""} {hlt:rememberOriginal $btn $original $sourceFile}
+    } on error {message options} {
+        catch {destroy $btn}
+        unset -nocomplain hlt_embedded_payload($btn) hlt_embedded_token($btn)
+        return -options $options $message
+    }
+    return 1
+}
+proc hlt:show_opaque_popup {btn reason} {
+    global hlt_opaque_token
+    if {![info exists hlt_opaque_token($btn)]} {return}
+    set value $hlt_opaque_token($btn)
+    set preview $value
+    if {[string length $preview]>8192} {
+        set preview "[string range $preview 0 8191]\n... (full raw token retained)"
+    }
+    hlt:popup_text "Opaque HLT record" "$reason\n\n$preview"
+}
+proc hlt:insert_opaque_button {w pos pair sourceFile reason} {
+    global hlt_widget_seq hlt_opaque_token
+    set btn "${w}.hltbtn[incr hlt_widget_seq]"
+    set label [string map [list "\n" " " "\r" " " "\t" " "] [lindex $pair 0]]
+    set label [string range $label 0 29]
+    button $btn -text "Opaque:$label" -relief flat -padx 1 -pady 0 -font {Consolas 10} -background #fff1c7 -activebackground #e2c06b -command [list hlt:show_opaque_popup $btn $reason]
+    try {
+        $w window create $pos -window $btn
+        set hlt_opaque_token($btn) $pair
+        hlt:rememberOriginal $btn $pair $sourceFile
+    } on error {message options} {
+        catch {destroy $btn}
+        unset -nocomplain hlt_opaque_token($btn)
+        return -options $options $message
+    }
+    return 1
+}
+# Same strict canonical base64 rule as the editor's named HLT
+# restore. A malformed review token remains visible as Opaque data,
+# not a silently truncated or interpreted attachment.
+proc hlt:decodeEmbedded {value} {
+    set compact [regsub -all {[ \t\r\n]} $value {}]
+    if {[catch {set bytes [binary decode base64 -strict $compact]}] ||
+        [binary encode base64 $bytes] ne $compact} {error "Invalid embedded HLT base64"}
+    return $bytes
+}
+proc hlt:insert_embedded_record {w pos key value sourceFile} {
+    set pair [list $key $value]
+    if {[catch {
+        set metadata ""
+        switch -- $key {
+            EN {set ftype N;set bytes [hlt:decodeEmbedded $value]}
+            EC - EV - EG {
+                if {[llength $value]!=3} {error "Invalid embedded metadata"}
+                set ftype [string range $key 1 end]
+                set metadata $value
+                set bytes [hlt:decodeEmbedded [lindex $value 2]]
+            }
+            EM - EF {
+                set ftype [lindex $value 0]
+                set expected [string range $key 1 end]
+                if {[llength $value]!=3 || $ftype ne $expected ||
+                    ![regexp {\A[A-Za-z0-9_-]{1,64}\Z} [lindex $value 1]]} {error "Invalid embedded file metadata"}
+                set metadata $value
+                set bytes [hlt:decodeEmbedded [lindex $value 2]]
+            }
+            default {error "Unsupported embedded HLT record"}
+        }
+    }]} {
+        return [hlt:insert_opaque_button $w $pos $pair $sourceFile "Invalid embedded payload or metadata"]
+    }
+    return [hlt:insert_embedded_button $w $pos $ftype $bytes $metadata $pair $sourceFile]
+}
+proc hlt:insert_image_file {w pos fname {original {}} {sourceFile ""}} {
+    if {![file isfile $fname] || [catch {image create photo -file $fname} img]} {return 0}
+    return [hlt:insert_thumbnail_image $w $pos $img [file tail $fname] [list I $fname] $original $sourceFile]
+}
+proc hlt:insert_image_record {w pos data64 sourceFile} {
+    set pair [list EI $data64]
+    if {[catch {set bytes [hlt:decodeEmbedded $data64];set img [image create photo -data $bytes]}]} {
+        return [hlt:insert_opaque_button $w $pos $pair $sourceFile "Invalid embedded image"]
+    }
+    return [hlt:insert_thumbnail_image $w $pos $img "Embedded image" $pair $pair $sourceFile]
+}
 proc hlt:insert_image_base64 {w pos data64} {
-    set img [image create photo -data [binary decode base64 $data64]]
-    return [hlt:insert_thumbnail_image $w $pos $img "Embedded image" [list EI $data64]]
+    return [hlt:insert_image_record $w $pos $data64 ""]
 }
 
 proc linepad_tag {prefix line} {
@@ -7246,44 +8247,55 @@ proc sync-line-heights {} {
     set g(sync_line_heights_inside) 0
 }
 
-proc hlt:placeholder {key value} {
+# Projection is an aid, never write-back authority. A compact CRC
+# and byte length groups candidates; exact local evidence distinguishes
+# even collisions. Identical exact token/context keeps its session ID.
+proc hlt:projectionIdentity {key value {sourceFile ""}} {
+    global hlt_projection_collisions
+    set reference ""
+    if {$key in {I M N F}} {set reference $value}
+    if {$key in {C V G EXT} && ![catch {llength $value} n]} {
+        if {$key eq "EXT" && $n==2} {set reference [lindex $value 0]}
+        if {$key ne "EXT" && $n==3} {set reference [lindex $value 2]}
+    }
+    if {$reference ne "" && $sourceFile ne "" && [file pathtype $reference] eq "relative"} {
+        catch {set reference [file normalize [file join [file dirname $sourceFile] $reference]]}
+    }
+    set exact [list $key $value $reference]
+    set bytes [encoding convertto utf-8 $exact]
+    set signature [format "%08x-%d" [zlib crc32 $bytes] [string length $bytes]]
+    if {![info exists hlt_projection_collisions($signature)]} {set hlt_projection_collisions($signature) {}}
+    set bucket $hlt_projection_collisions($signature)
+    set index [lsearch -exact $bucket $exact]
+    if {$index<0} {
+        set index [llength $bucket]
+        lappend hlt_projection_collisions($signature) $exact
+    }
+    return "$signature-[expr {$index+1}]"
+}
+proc hlt:placeholder {key value {sourceFile ""}} {
     set label $key
     switch -- $key {
-        I - M - N - F {
-            set label "$key:[file tail $value]"
-        }
+        I - M - N - F {if {![catch {file tail $value} tail]} {set label "$key:$tail"}}
         C {
-            set label "C:[file tail [lindex $value 2]]"
+            if {![catch {llength $value} n] && $n==3 && ![catch {file tail [lindex $value 2]} tail]} {set label "C:$tail"}
         }
-        V {
-            set label "V:[lindex $value 0]"
-        }
-        G {
-            set label "G:[lindex $value 0]"
-        }
-        EI - EM - EN - EC - EV - EG - EF {
-            set label $key
-        }
-        default {
-            set label $key
+        V - G {
+            if {![catch {llength $value} n] && $n==3} {set label "$key:[lindex $value 0]"}
         }
     }
-    return "<<${label}>>"
+    set label [string map [list "\r" {\r} "\n" {\n} "\t" {\t} "\x00" {\0}] $label]
+    if {[string length $label]>80} {set label "[string range $label 0 76]..."}
+    return "<<$label#[hlt:projectionIdentity $key $value $sourceFile]>>"
 }
-
-proc hlt:to_plain_for_diff {save} {
+proc hlt:to_plain_for_diff {save {sourceFile ""}} {
     set out ""
     foreach {key value} $save {
         switch -- $key {
-            T {
-                append out $value
-            }
-            I - EI - M - EM - N - EN - C - EC - V - EV - G - EG - F - EF {
-                append out [hlt:placeholder $key $value]
-            }
+            T {append out $value}
             default {
-                if {$key ni {S /S P E BG DF EXT}} {
-                    append out [hlt:placeholder $key $value]
+                if {$key ni {S /S P E BG DF}} {
+                    append out [hlt:placeholder $key $value $sourceFile]
                 }
             }
         }
@@ -7291,29 +8303,77 @@ proc hlt:to_plain_for_diff {save} {
     return $out
 }
 
+proc hlt:to_review_projection {save {sourceFile ""}} {
+    set styles {}
+    foreach {key val} $save {
+        if {$key ni {P E}} continue
+        set spec [hlt:parseTagSpec $val]
+        set tag [lindex $spec 0]
+        foreach {option value} [lrange $spec 1 end] {dict set styles $tag $option $value}
+    }
+    set out ""
+    foreach {key value} $save {
+        switch -- $key {
+            T {append out $value}
+            S {
+                set style [list $value]
+                foreach option [hlt:tagOptions] {
+                    if {[dict exists $styles $value $option]} {lappend style $option [dict get $styles $value $option]}
+                }
+                append out [hlt:placeholder STYLE $style]
+            }
+            /S {append out [hlt:placeholder STYLE-END $value]}
+            P - E - BG - DF {}
+            default {append out [hlt:placeholder $key $value $sourceFile]}
+        }
+    }
+    return $out
+}
+
 proc hlt:prepare_side_for_diff {w fname} {
+    global hlt_unverified_render
+    unset -nocomplain hlt_unverified_render($w)
+    hlt:resetRenderedStyles $w
+    set effectiveRaw [hlt:reviewTempInput $fname [expr {![hlt:is_file $fname]}]]
     if {![hlt:is_file $fname]} {
-        set cont [hlt:read_utf8_file $fname]
+        set cont [hlt:readReviewInput $fname]
         $w insert 1.0 $cont
-        return [list $fname 0 ""]
+        return [list $effectiveRaw 0 ""]
     }
 
-    set cont [hlt:read_utf8_file $fname]
+    set cont [hlt:readReviewInput $fname]
+    set snap [hlt:reviewSnapshot $fname]
+    set invalid [dict get $snap documentMetadata error]
+    if {$invalid ne ""} {
+        set hlt_unverified_render($w) 1
+        $w insert 1.0 $cont
+        return [list $effectiveRaw 1 "Unverified document metadata: $invalid. Raw input shown; no merge or side write."]
+    }
+    set historical [dict get $snap historicalPathTokens]
+    if {[llength $historical]} {
+        # Exact raw evidence only. In particular do not call restore
+        # which can otherwise decode a current/temporary path image.
+        set hlt_unverified_render($w) 1
+        $w insert 1.0 $cont
+        return [list $effectiveRaw 1 "Historical HLT has unresolved external references or malformed data ($historical). Raw revision shown; attachment content has not been verified. No merge or side write."]
+    }
     if {[catch {set save [concat $cont]} emsg]} {
         # malformed hlt; fall back to raw diff/display
+        set hlt_unverified_render($w) 1
         $w insert 1.0 $cont
-        return [list $fname 1 "Failed to parse HLT stream in $fname: $emsg"]
+        return [list $effectiveRaw 1 "Failed to parse HLT stream in $fname: $emsg"]
     }
 
-    hlt:restore $w $save loadingFromFile $fname
-    # Diff on rendered-text projection so multi-region changes become distinct
-    # diff hunks even when HLT source is physically one line.
-    set proj [hlt:to_plain_for_diff $save]
-    set ptmp [tmpfile "hltproj"]
-    set fp [open $ptmp w]
-    fconfigure $fp -encoding utf-8
-    puts -nonewline $fp $proj
-    close $fp
+    if {[catch {hlt:restore $w $save loadingFromFile $fname;set proj [hlt:to_review_projection $save $fname]} emsg]} {
+        set hlt_unverified_render($w) 1
+        $w delete 1.0 end
+        $w insert 1.0 $cont
+        return [list $effectiveRaw 1 "Failed to render HLT stream in $fname: $emsg; rendered save blocked"]
+    }
+    # HLT and ordinary operands must use the same logical LF
+    # encoding regardless of native Windows text translation.
+    set projected [::spectral_tk_source_guard::logical $proj]
+    set ptmp [hlt:materializeReviewBytes hltproj [encoding convertto utf-8 $projected]]
     return [list $ptmp 1 ""]
 }
 
@@ -7330,8 +8390,22 @@ proc rediff {} {
     global finfo
     global w
 
+    set g(diffReviewReady) 0
+    set g(hltReviewReady) 0
+    set g(returnValue) 2
+    set g(diff) {}
+    set g(count) 0
+    set g(pos) 0
+    array unset g diff3l*
+    array unset g diff3r*
+    set g(diff3l) {};set g(diff3r) {}
+    global hlt_projection_collisions
+    array unset hlt_projection_collisions
+    array set hlt_projection_collisions {}
+
     buttons disabled
 
+    hlt:beginReview
     # Read files into their widgets and build effective files for diff.
     array set effpath {}
     set hltWarnings {}
@@ -7343,7 +8417,7 @@ proc rediff {} {
         }
         show-info "reading $finfo(pth,$mod)..."
         if {[catch {set prepared [hlt:prepare_side_for_diff $text $finfo(pth,$mod)]} msg]} {
-            fatal-error "Failed to open file: $finfo(pth,$mod)"
+            error "Failed to prepare comparison input: $finfo(pth,$mod). $msg"
         }
         set effpath($mod) [lindex $prepared 0]
         set warn [lindex $prepared 2]
@@ -7352,126 +8426,31 @@ proc rediff {} {
         }
     }
 
-    # Diff the two files and store the summary lines into 'g(diff)'.
-    if {$opts(ignoreblanks) == 1} {
-        set diffcmd "$opts(diffcmd) $opts(ignoreblanksopt)  {$effpath(1)} \
-          {$effpath(2)}"
-    } else {
-        set diffcmd "$opts(diffcmd) {$effpath(1)} {$effpath(2)}"
-    }
-    show-info "Executing \"$diffcmd\""
-
-    set result [run-command "exec $diffcmd"]
-    set stdout [lindex $result 0]
-    set stderr [lindex $result 1]
-    set exitcode [lindex $result 2]
-    set g(returnValue) $exitcode
-
-    # The exit code is 0 if there are no differences and 1 if there
-    # are differences. Any other exit code means trouble
-    if {$exitcode < 0 || $exitcode > 1 || $stderr != ""} {
-        do-error "diff failed:\n$stderr"
-    }
-
-    set g(diff) {}
-    set lines [split $stdout "\n"]
-
-    # If there is no output and we got this far the files are equal,
-    # otherwise check if the first line begins with a line number. If
-    # not there was trouble and we abort. For instance, using a binary
-    # file results in the message "Binary files ..." etc on stdout,
-    # exit code 1. The message may wary depending on locale.
-    if {$lines != "" && [string match {[0-9]*} $lines] != 1} {
-        fatal-error "diff failed:\n$stdout"
-    }
-
-    # Collect all lines containing line numbers
-    foreach line $lines {
-        if {[string match {[0-9]*} $line]} {
-            lappend g(diff) $line
-        }
-    }
+    # Both actual inputs go through a validated literal argv boundary.
+    lassign [hlt:runNormalDiff $effpath(1) $effpath(2)] comparisonStatus headers
+    set g(diff) $headers
 
     if {$g(ancfileset)} {
         set ancDiffPath $g(ancfile)
+        if {![hlt:is_file $g(ancfile)]} {set ancDiffPath [hlt:reviewTempInput $g(ancfile) 1]}
         if {[hlt:is_file $g(ancfile)]} {
             set ancWidget .__hltAncTmp
             catch {destroy $ancWidget}
             text $ancWidget
-            set ancPrepared [hlt:prepare_side_for_diff $ancWidget $g(ancfile)]
-            set ancDiffPath [lindex $ancPrepared 0]
-            set ancWarn [lindex $ancPrepared 2]
-            if {$ancWarn != ""} {
-                lappend hltWarnings $ancWarn
-            }
-            destroy $ancWidget
+            try {
+                set ancPrepared [hlt:prepare_side_for_diff $ancWidget $g(ancfile)]
+                set ancDiffPath [lindex $ancPrepared 0]
+                set ancWarn [lindex $ancPrepared 2]
+                if {$ancWarn != ""} {lappend hltWarnings $ancWarn}
+            } finally {destroy $ancWidget}
         }
 
-        # 3-way merge - compare 1st file (left: diff3l) with ancestor
-        if {$opts(ignoreblanks) == 1} {
-            set diffcmd "$opts(diffcmd) $opts(ignoreblanksopt) \
-              {$effpath(1)} {$ancDiffPath}"
-        } else {
-            set diffcmd "$opts(diffcmd) {$effpath(1)} {$ancDiffPath}"
-        }
-        show-info "Executing \"$diffcmd\""
-        set result [run-command "exec $diffcmd"]
-        set stdout [lindex $result 0]
-        set stderr [lindex $result 1]
-        set exitcode [lindex $result 2]
-        if {$exitcode < 0 || $exitcode > 1 || $stderr != ""} {
-            fatal-error "diff3 failed:\n$stderr"
-        }
-        set lines [split $stdout "\n"]
-        set g(diff3l) {}
-        foreach line $lines {
-            if {[string match {[0-9]*} $line]} {
-                if {[regexp {^[0-9]*,} $line match]} {
-                    regexp {([0-9]*),([0-9]*).*} $line matchvar s1 s2
-                } else {
-                    regexp {([0-9]*).*} $line matchvar s1
-                    set s2 $s1
-                }
-
-                lappend g(diff3l) $s1
-                for {set i $s1} {$i <= $s2} {incr i} {
-                    set g(diff3l$i) 1
-                }
-            }
-        }
-
-        # 3-way merge - compare 2nd file (right: diff3r) with ancestor
-        if {$opts(ignoreblanks) == 1} {
-            set diffcmd "$opts(diffcmd) $opts(ignoreblanksopt) \
-              {$effpath(2)} {$ancDiffPath}"
-        } else {
-            set diffcmd "$opts(diffcmd) {$effpath(2)} {$ancDiffPath}"
-        }
-        show-info "Executing \"$diffcmd\""
-        set result [run-command "exec $diffcmd"]
-        set stdout [lindex $result 0]
-        set stderr [lindex $result 1]
-        set exitcode [lindex $result 2]
-        if {$exitcode < 0 || $exitcode > 1 || $stderr != ""} {
-            fatal-error "diff3 failed:\n$stderr"
-        }
-        set lines [split $stdout "\n"]
-        set g(diff3r) {}
-        foreach line $lines {
-            if {[string match {[0-9]*} $line]} {
-                if {[regexp {^[0-9]*,} $line match]} {
-                    regexp {([0-9]*),([0-9]*).*} $line matchvar s1 s2
-                } else {
-                    regexp {([0-9]*).*} $line matchvar s1
-                    set s2 $s1
-                }
-
-                lappend g(diff3r) $s1
-                for {set i $s1} {$i <= $s2} {incr i} {
-                    set g(diff3r$i) 1
-                }
-            }
-        }
+        # Both ancestor comparisons must succeed before choices get a
+        # verified review. A failed second/third child never seals it.
+        lassign [hlt:runNormalDiff $effpath(1) $ancDiffPath] leftStatus leftHeaders
+        lassign [hlt:runNormalDiff $effpath(2) $ancDiffPath] rightStatus rightHeaders
+        hlt:recordAncestorHeaders l $leftHeaders
+        hlt:recordAncestorHeaders r $rightHeaders
     }
 
     # Mark up the two text widgets and go to the first diff (if there is one).
@@ -7489,7 +8468,9 @@ proc rediff {} {
         move 1 0 1
         buttons normal
     } else {
-        after idle {show-info "Files are identical"}
+        if {[hlt:metadataChanged]} {
+            after idle {show-info "Material lines identical; document metadata differs. Open Merge Preview."}
+        } else {after idle {show-info "Files are identical"}}
         buttons disabled
     }
 
@@ -7502,8 +8483,17 @@ proc rediff {} {
     catch {schedule-sync-line-heights}
 
     if {[llength $hltWarnings] > 0} {
+        set g(hltReviewWarnings) $hltWarnings
+        # Keep the raw fallback visible, but never authorize a review
+        # from inputs whose source/render projection did not verify.
+        set g(returnValue) 2
         do-error [join $hltWarnings "\n"]
+        return 1
     }
+    hlt:sealReview
+    set g(returnValue) [expr {$comparisonStatus || [hlt:metadataChanged] ? 1 : 0}]
+    set g(diffReviewReady) 1
+    return 1
 }
 
 ###############################################################################
@@ -7560,23 +8550,28 @@ proc recompute-diff {} {
     set current $g(pos)
     debug-info "current position $g(pos)"
 
-    do-diff
-    move $current 0 1
-    center
+    if {[do-diff]} {
+        move $current 0 1
+        center
+    }
 }
 
 
 ###############################################################################
 # Flash the "rediff" button and then kick off a rediff.
 ###############################################################################
-proc do-diff {} {
+proc do-diff {{alreadyConfirmed 0}} {
     debug-info "do-diff ()"
     global g finfo map errorInfo
     global opts
 
-    wipe-window
-    update idletasks
+    if {!$alreadyConfirmed && ![merge-confirm-abandon "Recompute the comparison"]} {return 0}
+    set g(diffReviewReady) 0
+    set g(hltReviewReady) 0
+    set g(returnValue) 2
     set result [catch {
+        wipe-window
+        update idletasks
         if {$g(mapheight)} {
             ## FIXME this could better a catch
             catch {$map blank}
@@ -7584,7 +8579,7 @@ proc do-diff {} {
 
         rediff
         merge-read-file
-        merge-add-marks
+        if {![merge-add-marks]} {error "Merge preview could not be verified."}
 
         # If a map exists, recreate it
         if {$opts(showmap)} {
@@ -7594,12 +8589,19 @@ proc do-diff {} {
 
     } output]
 
-    #debug-info "  result: $result   outptut: $output"
-    check-error $result $output
-
-    if {$g(mergefileset)} {
+    if {$result} {
+        set g(diffReviewReady) 0
+        set g(hltReviewReady) 0
+        set g(returnValue) 2
+        set g(count) 0;set g(pos) 0;set g(diff) {}
+        buttons disabled
+        do-error "Comparison not completed: $output\nNo review is authorized; correct the problem and recompute."
+        return 0
+    }
+    if {$g(mergefileset) || ([hlt:metadataChanged] && !$g(count)) || [hlt:metadataPending]} {
         do-show-merge 1
     }
+    return 1
 }
 
 proc maximize-main-window {} {
@@ -7681,13 +8683,11 @@ proc main {} {
 
     set cmd_empty [commandline]
     if {! $cmd_empty} {
-        assemble-args
+        if {[assemble-args] != 0} {do-exit 2;return}
     } else {
-        newDiffDialog
-        # If they cancel the dialog before doing any diffs, exit
-        if {[assemble-args] != 0} {
-          return
-        }
+        # At startup only, cancellation ends the empty application.
+        if {![newDiffDialog]} {do-exit; return}
+        if {[assemble-args] != 0} {return}
         set cmd_empty 0
     }
 
@@ -7834,7 +8834,7 @@ proc centerWindow {w {size {}}} {
 ###############################################################################
 proc newDiffDialog {} {
     debug-info "newDiffDialog"
-    global g w
+    global g w waitvar
     global finfo
 
     set g(mergefile) ""
@@ -7860,8 +8860,7 @@ proc newDiffDialog {} {
             setAquaDialogStyle $w(newDiffPopup)
         }
 
-        wm protocol $w(newDiffPopup) WM_DELETE_WINDOW {wm withdraw \
-            $w(newDiffPopup)}
+        wm protocol $w(newDiffPopup) WM_DELETE_WINDOW {set waitvar 0}
         wm withdraw $w(newDiffPopup)
 
         set simple [frame $w(newDiffPopup).simple -borderwidth 2 -relief groove]
@@ -7938,8 +8937,7 @@ proc newDiffDialog {} {
         }
         button $commands.cancel -text "Cancel" -width 5 -default normal \
           -command {
-            if {! [winfo exists .client]} {do-exit}
-            wm withdraw $w(newDiffPopup); set waitvar 0
+            set waitvar 0
         }
         pack $commands.ok $commands.cancel -side left -fill none -expand y \
           -pady 4
@@ -7964,8 +8962,15 @@ proc newDiffDialog {} {
     wm deiconify $w(newDiffPopup)
     raise $w(newDiffPopup)
     focus $w(newDiffPopup,entry1)
-    tkwait variable waitvar
-    wm withdraw $w(newDiffPopup)
+    # Keep the active merge draft inaccessible while changing input paths.
+    set priorGrab [grab current $w(newDiffPopup)]
+    grab set $w(newDiffPopup)
+    try {tkwait variable waitvar} finally {
+        grab release $w(newDiffPopup)
+        if {$priorGrab ne "" && [winfo exists $priorGrab]} {grab set $priorGrab}
+        wm withdraw $w(newDiffPopup)
+    }
+    return [expr {$waitvar eq "1"}]
 }
 
 proc open-more-options {} {
@@ -8701,10 +9706,11 @@ Preferences are organized into three categories: General, Display and \
 
 <bld>$pref(diffcmd)</bld>
 
-This is the command to run to generate a diff of the two files. Typically \
-      this will be "diff".  When this command is run, the ignore-blanks \
-      options and the names of two files to be diffed will be added as the \
-      last to arguments on the command line.
+This is the trusted local executable and ordinary options as a Tcl list. \
+      Typically this is "diff". Use braces around a path containing spaces. \
+      Ignore-blanks options and two absolute file operands are appended as \
+      literal arguments. Pipelines/redirections/background operators are \
+      not supported. The command must return complete normal diff output.
 
 <bld>$pref(ignoreblanksopt)</bld>
 
@@ -9052,56 +10058,31 @@ proc do-edit {} {
 # Save one of the editable diff panels.
 ###############################################################################
 proc save-panel {side} {
-    global finfo
-    global w
-
+    global finfo g w
     switch -- $side {
-    left {
-            set fileno 1
-            set widget $w(LeftText)
-        }
-    right {
-            set fileno 2
-            set widget $w(RightText)
-        }
-    default {
-            do-error "Unknown side \"$side\""
-            return
-        }
+        left {set fileno 1;set widget $w(LeftText)}
+        right {set fileno 2;set widget $w(RightText)}
+        default {do-error "Unknown side \"$side\"";return 0}
     }
-
     if {$finfo(tmp,$fileno)} {
-        do-error "This side is backed by a temporary/revision file and cannot \
-          be saved in place."
-        return
+        do-error "This side is backed by a temporary/revision file and cannot be saved in place."
+        return 0
     }
-
-    set target $finfo(pth,$fileno)
-    if {$target == ""} {
-        do-error "No target file is associated with this side."
-        return
+    if {$finfo(pth,$fileno) eq ""} {do-error "No target file is associated with this side.";return 0}
+    if {[info exists g(diffReviewReady)] && !$g(diffReviewReady)} {
+        do-error "No successful comparison; recompute before saving."
+        return 0
     }
-
-    if {[hlt:is_file $target]} {
-        if {[catch {set saved [hlt:save $widget 1.0 end savingToFile $target]} msg]} {
-            do-error "Failed to serialize HLT content:\n$target\n\n$msg"
-            return
-        }
-        lassign [hlt:validate_span_structure $saved] span_ok span_msg
-        if {!$span_ok} {
-            do-error "Failed to save HLT content:\n$target\n\nInvalid span structure: $span_msg"
-            return
-        }
-        set data $saved
+    if {[catch {set outcome [hlt:commitSide $side $fileno $widget]} msg]} {
+        do-error "Cannot save reviewed side: $msg"
+        return 0
+    }
+    if {$outcome eq "already-current"} {
+        show-info "Side already current; original file untouched"
     } else {
-        set data [$widget get 1.0 end-1c]
+        show-info "Side saved; recompute comparison before merging"
     }
-
-    if {[catch {hlt:write_utf8_file $target $data} msg]} {
-        do-error "Failed to save file:\n$target\n\n$msg"
-        return
-    }
-    show-info "Saved $target"
+    return 1
 }
 
 ##########################################################################
